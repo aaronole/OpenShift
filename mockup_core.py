@@ -1,0 +1,641 @@
+"""
+MockUp engine: reads the weekly WellSky schedule, fits open shifts around a
+caregiver's existing shifts, and draws the caregiver PDFs.
+
+No Streamlit in here, so it can be tested on its own.
+"""
+
+import io
+import re
+from datetime import date, datetime, timedelta
+
+from bs4 import BeautifulSoup
+
+import fills_core as core
+
+BUFFER_MINUTES = 15          # gap kept between a fitted open shift and its neighbors
+ALL_REGIONS = list(core.REGIONS)
+UNKNOWN_REGION = "Area unknown"
+
+DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+
+# ==========================================
+# TIME HELPERS
+# ==========================================
+
+_TIME_RE = re.compile(r"(\d{1,2})(?::(\d{2}))?\s*([aApP])(?:\.?[mM]\.?)?")
+
+
+def parse_time_range(text: str):
+    """'9:00 AM - 1:00 PM', '9a-1p', '9:00am to 1:00pm' -> (540, 780), else None."""
+    found = _TIME_RE.findall(text or "")
+    if len(found) < 2:
+        return None
+
+    def to_min(h, m, ap):
+        h = int(h) % 12
+        if ap.lower() == "p":
+            h += 12
+        return h * 60 + int(m or 0)
+
+    (h1, m1, a1), (h2, m2, a2) = found[0], found[1]
+    start, end = to_min(h1, m1, a1), to_min(h2, m2, a2)
+    if end <= start:               # overnight or typo: treat as unknown end
+        end = start + 24 * 60 if end < start else start
+    return start, end
+
+
+def fmt12(minutes):
+    """540 -> '9:00 AM'. None -> ''."""
+    if minutes is None:
+        return ""
+    minutes %= 24 * 60
+    h, m = divmod(minutes, 60)
+    return f"{(h + 11) % 12 + 1}:{m:02d} {'AM' if h < 12 else 'PM'}"
+
+
+def fmt_short(minutes):
+    """540 -> '9a', 570 -> '9:30a'."""
+    if minutes is None:
+        return ""
+    h, m = divmod(minutes % (24 * 60), 60)
+    return f"{(h + 11) % 12 + 1}{(':%02d' % m) if m else ''}{'a' if h < 12 else 'p'}"
+
+
+def fmt_range(start, end):
+    if start is None or end is None:
+        return "Time TBD"
+    return f"{fmt12(start)} – {fmt12(end)}"
+
+
+def to_hhmm(minutes):
+    if minutes is None:
+        return ""
+    h, m = divmod(minutes, 60)
+    return f"{h:02d}:{m:02d}"
+
+
+def from_hhmm(text):
+    try:
+        h, m = text.split(":")[:2]
+        return int(h) * 60 + int(m)
+    except (ValueError, AttributeError):
+        return None
+
+
+# ==========================================
+# READING THE WEEKLY PAGE
+# ==========================================
+
+_CAREGIVER_CLASS_HINTS = ("caregiver", "employee", "staff", "cg-name", "worker")
+
+
+def _clean_name(text: str) -> str:
+    text = re.sub(r"\s+", " ", text or "").strip(" ,-")
+    if "," in text:                              # "Last, First" -> "First Last"
+        last, first = (p.strip() for p in text.split(",", 1))
+        text = f"{first} {last}".strip()
+    return text
+
+
+def _event_caregiver(event):
+    """
+    Best guess at who a scheduled (not open) shift belongs to. WellSky's markup
+    for this hasn't been confirmed yet, so try the likely places in order.
+    """
+    for el in event.find_all(True):
+        classes = " ".join(el.get("class", [])).lower()
+        if any(h in classes for h in _CAREGIVER_CLASS_HINTS):
+            name = _clean_name(el.get_text(" ", strip=True))
+            if name:
+                return name
+    for attr in ("data-caregiver", "data-caregiver-name", "data-employee", "title"):
+        if event.get(attr):
+            name = _clean_name(event[attr])
+            if name and not _TIME_RE.search(name):
+                return name
+    text = event.get_text(" ", strip=True)
+    text = _TIME_RE.sub(" ", text)
+    text = re.sub(r"[-–—:]+", " ", text)
+    text = _clean_name(text)
+    return text or None
+
+
+def diagnose_html(html: str, limit: int = 2500) -> str:
+    """The raw markup of one scheduled (non-open) shift, to confirm how WellSky labels caregivers."""
+    soup = BeautifulSoup(html, "html.parser")
+    for row in soup.find_all("tr", class_="sched_row"):
+        for event in row.find_all("div", attrs={"data-start": True}):
+            if not core.has_shift_class(event.get("class")):
+                return str(event)[:limit]
+    return ""
+
+
+def parse_weekly(html: str, client_lookup: dict) -> dict:
+    """
+    Turn the weekly page into:
+      open_shifts : list of dicts (one per open shift)
+      scheduled   : list of dicts (shifts already assigned to a caregiver)
+      caregivers  : sorted list of caregiver names found on the page
+      week_start  : the Sunday of that week (date)
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    rows = soup.find_all("tr", class_="sched_row")
+    if not rows:
+        raise core.FillsError("No client rows found on the schedule page.")
+
+    events, counter = [], 0
+    for row in rows:
+        person = row.find("div", class_="person-name")
+        a_tag = person.find("a") if person else None
+        if not a_tag:
+            continue
+        client_text = a_tag.get_text(strip=True)
+        if "," not in client_text:
+            continue
+        last, first = (x.strip() for x in client_text.split(",", 1))
+        m = re.search(r"(\d{3,})", a_tag.get("href", "") or "")
+        client_id = m.group(1) if m else ""
+        info = client_lookup.get((last.lower(), first.lower())) if client_lookup else None
+        regions = core.get_regions(info["tags"], ALL_REGIONS) if info else []
+
+        for event in row.find_all("div", attrs={"data-start": True}):
+            try:
+                dt = datetime.strptime(event["data-start"][:19], "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                continue
+            span = event.find("span", class_="time")
+            time_text = span.get_text(strip=True) if span else ""
+            rng = parse_time_range(time_text)
+            if rng is None:
+                s = dt.hour * 60 + dt.minute
+                end_attr = event.get("data-end")
+                try:
+                    e = datetime.strptime(end_attr[:19], "%Y-%m-%d %H:%M:%S")
+                    rng = (s, e.hour * 60 + e.minute)
+                except (TypeError, ValueError):
+                    rng = (s, None)
+            is_open = core.has_shift_class(event.get("class"))
+            counter += 1
+            events.append({
+                "id": f"{'o' if is_open else 'e'}{event.get('data-event-id') or counter}_{counter}",
+                "open": is_open,
+                "client": core.short_name(last, first),
+                "client_id": client_id,
+                "city": info["city"] if info else "",
+                "regions": regions or ([UNKNOWN_REGION] if not info else []),
+                "date": dt.strftime("%Y-%m-%d"),
+                "start": rng[0], "end": rng[1],
+                "caregiver": None if is_open else _event_caregiver(event),
+            })
+
+    if not events:
+        raise core.FillsError("The schedule page had no shifts on it.")
+
+    # which visit of the day is it (only matters for clients with 2+ per day)
+    by_client_day = {}
+    for ev in events:
+        by_client_day.setdefault((ev["client_id"] or ev["client"], ev["date"]), []).append(ev)
+    for group in by_client_day.values():
+        group.sort(key=lambda e: e["start"] if e["start"] is not None else 0)
+        for i, ev in enumerate(group, 1):
+            ev["visit"] = i if len(group) > 1 else None
+            ev["visits_total"] = len(group)
+
+    earliest = min(date.fromisoformat(e["date"]) for e in events)
+    week_start = earliest - timedelta(days=(earliest.weekday() + 1) % 7)
+
+    open_shifts = [e for e in events if e["open"]]
+    scheduled = [e for e in events if not e["open"] and e["caregiver"]]
+    caregivers = sorted({e["caregiver"] for e in scheduled})
+    return {
+        "week_start": week_start.isoformat(),
+        "open_shifts": open_shifts,
+        "scheduled": scheduled,
+        "caregivers": caregivers,
+        "has_unknown_region": any(UNKNOWN_REGION in e["regions"] for e in open_shifts),
+    }
+
+
+def load_week(username, password, weeks, client_file=None, progress=None):
+    """Log in, pull the week and the client list, and return (dataset, raw html)."""
+    waiter = core.Waiter(progress)
+    session, html = core.login_and_fetch_weekly(username, password, weeks, waiter)
+    if client_file is not None:
+        lookup = core.build_client_lookup(client_file)
+    else:
+        lookup = core.fetch_client_lookup(session, waiter)
+    waiter.say("Reading the schedule...")
+    return parse_weekly(html, lookup), html
+
+
+# ==========================================
+# SAMPLE DATA (for trying the app without WellSky)
+# ==========================================
+
+def demo_dataset(week_start=None) -> dict:
+    if week_start is None:
+        today = date.today()
+        week_start = today + timedelta(days=(6 - today.weekday()) % 7 or 7)  # next Sunday
+    ws = week_start
+
+    def d(i):
+        return (ws + timedelta(days=i)).isoformat()
+
+    T = lambda h, m=0: h * 60 + m
+    n = [0]
+
+    def ev(open_, client, city, regions, day, s, e, cg=None, visit=None, total=1):
+        n[0] += 1
+        return {"id": f"{'o' if open_ else 'e'}{n[0]}", "open": open_, "client": client, "client_id": str(n[0]),
+                "city": city, "regions": regions, "date": d(day), "start": s, "end": e,
+                "caregiver": cg, "visit": visit, "visits_total": total}
+
+    U, S, W = "Utah County", "Salt Lake County", "Weber/Davis/Logan"
+    sched = [
+        ev(0, "Robert T.", "Provo", [U], 1, T(8), T(12), "Maria Alvarez"),
+        ev(0, "Dana W.", "Provo", [U], 1, T(14), T(18), "Maria Alvarez"),
+        ev(0, "Robert T.", "Provo", [U], 3, T(9), T(13), "Maria Alvarez"),
+        ev(0, "Lena N.", "Orem", [U], 5, T(8), T(14), "Maria Alvarez"),
+        ev(0, "Paul H.", "Salt Lake City", [S], 0, T(10), T(16), "James Okafor"),
+        ev(0, "Greta L.", "Murray", [S], 2, T(7), T(11), "James Okafor"),
+        ev(0, "Paul H.", "Salt Lake City", [S], 2, T(15), T(19), "James Okafor"),
+        ev(0, "Greta L.", "Murray", [S], 4, T(8), T(12), "James Okafor"),
+        ev(0, "Eva S.", "Sandy", [S], 1, T(9), T(15), "Priya Raman"),
+        ev(0, "Eva S.", "Sandy", [S], 2, T(9), T(15), "Priya Raman"),
+        ev(0, "Marco C.", "Draper", [S], 3, T(16), T(20), "Priya Raman"),
+        ev(0, "Eva S.", "Sandy", [S], 6, T(9), T(13), "Priya Raman"),
+        ev(0, "Hal J.", "Ogden", [W], 1, T(13), T(17), "Tyler Brooks"),
+        ev(0, "Hal J.", "Ogden", [W], 4, T(13), T(17), "Tyler Brooks"),
+        ev(0, "Fay C.", "Layton", [W], 5, T(9), T(12), "Tyler Brooks"),
+        ev(0, "Abe B.", "Orem", [U], 0, T(8), T(12), "Hannah Lund"),
+        ev(0, "Abe B.", "Orem", [U], 3, T(8), T(12), "Hannah Lund"),
+        ev(0, "Kay O.", "Lehi", [U], 3, T(13), T(17), "Hannah Lund"),
+        ev(0, "Abe B.", "Orem", [U], 5, T(10), T(16), "Hannah Lund"),
+    ]
+    opens = [
+        ev(1, "Wes F.", "Provo", [U], 1, T(12, 30), T(14)),
+        ev(1, "Vera D.", "Orem", [U], 1, T(18), T(21)),
+        ev(1, "Bea W.", "Sandy", [S], 2, T(11, 30), T(14, 30)),
+        ev(1, "Cal A.", "Salt Lake City", [S], 2, T(8), T(10), visit=1, total=2),
+        ev(1, "Cal A.", "Salt Lake City", [S], 2, T(17), T(19), visit=2, total=2),
+        ev(1, "Nina G.", "Provo", [U], 3, T(14), T(18)),
+        ev(1, "Tom H.", "Orem", [U], 4, T(12, 30), T(16, 30)),
+        ev(1, "Rae D.", "Ogden", [W], 4, T(17), T(20)),
+        ev(1, "Owen P.", "Lehi", [U], 5, T(16), T(19)),
+        ev(1, "Sue M.", "Sandy", [S], 6, T(13, 30), T(17, 30)),
+        ev(1, "Ira K.", "Logan", [W], 0, T(13), T(17)),
+        ev(1, "Mae R.", "Draper", [S], 3, T(9), T(11), visit=1, total=2),
+        ev(1, "Mae R.", "Draper", [S], 3, T(15), T(17), visit=2, total=2),
+    ]
+    return {
+        "week_start": ws.isoformat(),
+        "open_shifts": opens,
+        "scheduled": sched,
+        "caregivers": sorted({e["caregiver"] for e in sched}),
+        "has_unknown_region": False,
+    }
+
+
+# ==========================================
+# FITTING OPEN SHIFTS INTO A DAY
+# ==========================================
+
+def fit_day(items, buffer=BUFFER_MINUTES):
+    """
+    items: one day's shifts in the order the scheduler arranged them. Each is
+      {"ref", "open": bool, "start", "end"}  (existing shifts: their times;
+      open shifts: their original WellSky times).
+    Returns {ref: (start, end) or None} for every open shift, where None means
+    "doesn't fit, leave blank".
+
+    Rules: an open shift sitting between two existing shifts is kept `buffer`
+    minutes from at least one of them, on the side nearer its original time. With
+    only one neighbor it keeps its original time unless that is closer than
+    `buffer`. Several open shifts in a row are fitted as one block.
+    """
+    result = {}
+    i, n = 0, len(items)
+    while i < n:
+        if not items[i]["open"]:
+            i += 1
+            continue
+        j = i
+        while j < n and items[j]["open"]:
+            j += 1
+        run = items[i:j]
+        prev_end = items[i - 1]["end"] if i > 0 else None
+        next_start = items[j]["start"] if j < n else None
+        _fit_run(run, prev_end, next_start, buffer, result)
+        i = j
+    return result
+
+
+def _fit_run(run, prev_end, next_start, buffer, result):
+    durations = []
+    for it in run:
+        if it["start"] is None or it["end"] is None or it["end"] <= it["start"]:
+            durations = None
+            break
+        durations.append(it["end"] - it["start"])
+    if durations is None:
+        for it in run:
+            result[it["ref"]] = None
+        return
+
+    total = sum(durations) + buffer * (len(run) - 1)
+    pref = run[0]["start"]
+    lo = prev_end + buffer if prev_end is not None else None
+    hi = next_start - buffer if next_start is not None else None
+
+    if lo is not None and hi is not None:
+        if hi - lo < total:
+            start = None
+        else:
+            flush_low, flush_high = lo, hi - total
+            start = flush_low if abs(flush_low - pref) <= abs(flush_high - pref) else flush_high
+    elif lo is not None:
+        start = max(pref, lo)
+    elif hi is not None:
+        start = min(pref, hi - total)
+    else:
+        start = pref
+
+    if start is not None and (start < 0 or start + total > 24 * 60):
+        start = None
+    if start is None:
+        for it in run:
+            result[it["ref"]] = None
+        return
+    t = start
+    for it, d in zip(run, durations):
+        result[it["ref"]] = (t, t + d)
+        t += d + buffer
+
+
+# ==========================================
+# BUILD -> REVIEW -> SEND DATA
+# ==========================================
+
+def board_data(dataset, picked):
+    """What the Build screen needs, as plain JSON."""
+    ws = date.fromisoformat(dataset["week_start"])
+    days = [{"date": (ws + timedelta(days=i)).isoformat(), "name": DAY_NAMES[i],
+             "label": (ws + timedelta(days=i)).strftime("%b ") + str((ws + timedelta(days=i)).day)} for i in range(7)]
+    regions = list(ALL_REGIONS) + ([UNKNOWN_REGION] if dataset.get("has_unknown_region") else [])
+    caregivers = []
+    for name in picked:
+        shifts = [e for e in dataset["scheduled"] if e["caregiver"] == name]
+        shifts.sort(key=lambda e: (e["date"], e["start"] or 0))
+        caregivers.append({"id": name, "name": name, "shifts": shifts})
+    return {"days": days, "regions": regions, "open_shifts": dataset["open_shifts"], "caregivers": caregivers}
+
+
+def build_review(dataset, picked, plan):
+    """
+    plan: {caregiver: {date: [ref, ...]}} from the Build screen (the order is the
+    scheduler's). Returns the Review screen's data, with open shifts auto-timed.
+    """
+    open_by_id = {e["id"]: e for e in dataset["open_shifts"]}
+    sched_by_id = {e["id"]: e for e in dataset["scheduled"]}
+    ws = date.fromisoformat(dataset["week_start"])
+    days = [(ws + timedelta(days=i)) for i in range(7)]
+    out = []
+    for name in picked:
+        per_day = (plan or {}).get(name, {})
+        day_cols = []
+        for d in days:
+            iso = d.isoformat()
+            refs = per_day.get(iso)
+            if refs is None:       # never touched: default to scheduled shifts in time order
+                base = sorted((e for e in dataset["scheduled"] if e["caregiver"] == name and e["date"] == iso),
+                              key=lambda e: e["start"] or 0)
+                refs = [e["id"] for e in base]
+            fit_in = []
+            for r in refs:
+                src = open_by_id.get(r) or sched_by_id.get(r)
+                if src:
+                    fit_in.append({"ref": r, "open": src["open"], "start": src["start"], "end": src["end"]})
+            fitted = fit_day(fit_in)
+            items = []
+            for it in fit_in:
+                src = open_by_id.get(it["ref"]) or sched_by_id.get(it["ref"])
+                t = fitted.get(it["ref"]) if src["open"] else (src["start"], src["end"])
+                items.append({
+                    "ref": it["ref"], "added": src["open"], "client": src["client"], "city": src["city"],
+                    "visit": src.get("visit"), "visits_total": src.get("visits_total", 1),
+                    "start": t[0] if t else None, "end": t[1] if t else None,
+                    "orig_start": src["start"], "orig_end": src["end"],
+                    "priority": False,
+                })
+            day_cols.append({"date": iso, "items": items})
+        out.append({"id": name, "name": name, "days": day_cols})
+    return {
+        "week_start": dataset["week_start"],
+        "days": [{"date": d.isoformat(), "name": DAY_NAMES[i], "label": d.strftime("%b ") + str(d.day)}
+                 for i, d in enumerate(days)],
+        "caregivers": out,
+    }
+
+
+def week_title(week_start_iso):
+    ws = date.fromisoformat(week_start_iso)
+    we = ws + timedelta(days=6)
+    return f"Week of {ws.strftime('%b')} {ws.day} – {we.strftime('%b')} {we.day}"
+
+
+def item_status(item):
+    """'priority' | 'added' | 'existing' for colouring."""
+    if item["added"]:
+        return "priority" if item.get("priority") else "added"
+    return "existing"
+
+
+def changed_time(item):
+    return (not item["added"] and item["start"] is not None
+            and (item["start"] != item["orig_start"] or item["end"] != item["orig_end"]))
+
+
+def visit_text(item):
+    if item.get("visit"):
+        return f"Visit {item['visit']} of {item['visits_total']}"
+    return ""
+
+
+# ==========================================
+# PDF
+# ==========================================
+
+TEAL = (0x1D / 255, 0x50 / 255, 0x66 / 255)
+GRAY_FILL = (0.89, 0.90, 0.91)
+GRAY_TEXT = (0.15, 0.2, 0.23)
+RED = (0x9B / 255, 0x1C / 255, 0x1C / 255)
+MUTED = (0.42, 0.42, 0.42)
+
+
+def schedule_pdf(review, caregiver_ids=None) -> bytes:
+    """One landscape letter page per caregiver in `review` (all, or just caregiver_ids)."""
+    from reportlab.lib.pagesizes import landscape, letter
+    from reportlab.pdfgen import canvas
+
+    buf = io.BytesIO()
+    page_w, page_h = landscape(letter)
+    c = canvas.Canvas(buf, pagesize=(page_w, page_h))
+    for cg in review["caregivers"]:
+        if caregiver_ids is not None and cg["id"] not in caregiver_ids:
+            continue
+        _draw_page(c, page_w, page_h, review, cg)
+        c.showPage()
+    c.save()
+    return buf.getvalue()
+
+
+def _tile_lines(item):
+    """Text lines for one tile: [(text, bold, struck, muted)]."""
+    lines = []
+    if changed_time(item):
+        lines.append((fmt_range(item["orig_start"], item["orig_end"]), False, True, True))
+    lines.append((fmt_range(item["start"], item["end"]), True, False, False))
+    lines.append((item["client"], False, False, False))
+    if item["city"]:
+        lines.append((item["city"], False, False, False))
+    return lines
+
+
+def _draw_page(c, pw, ph, review, cg):
+    margin = 36
+    top = ph - margin
+    c.setFillColorRGB(*TEAL)
+    c.setFont("Helvetica-Bold", 22)
+    c.drawString(margin, top - 20, cg["name"])
+    c.setFillColorRGB(*MUTED)
+    c.setFont("Helvetica", 11)
+    c.drawString(margin, top - 38, week_title(review["week_start"]))
+    c.setFillColorRGB(*TEAL)
+    c.setFont("Helvetica-Bold", 10)
+    c.drawRightString(pw - margin, top - 20, "STONEBRIDGE HOME CARE SOLUTIONS")
+    c.setStrokeColorRGB(*TEAL)
+    c.setLineWidth(1.5)
+    c.line(margin, top - 48, pw - margin, top - 48)
+
+    legend_h = 30
+    grid_top = top - 60
+    grid_bottom = margin + legend_h
+    gap = 5
+    col_w = (pw - 2 * margin - 6 * gap) / 7
+    head_h = 28
+    avail = grid_top - grid_bottom - head_h - 6
+
+    # shrink the type until the busiest day fits on the page
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+    scale = 1.25
+    while True:
+        fs, pad = 8.5 * scale, 4.5 * scale
+        lh = fs * 1.22
+        worst, widest = 0, 0
+        for day in cg["days"]:
+            h = 0
+            for it in day["items"]:
+                lines = _tile_lines(it)
+                h += len(lines) * lh + 2 * pad + 4
+                for text, bold, _s, _m in lines:
+                    widest = max(widest, stringWidth(text, "Helvetica-Bold" if bold else "Helvetica", fs))
+            worst = max(worst, h)
+        if (worst <= avail and widest <= col_w - 8) or scale < 0.45:
+            break
+        scale -= 0.05
+
+    for i, (day, meta) in enumerate(zip(cg["days"], review["days"])):
+        x = margin + i * (col_w + gap)
+        c.setFillColorRGB(*TEAL)
+        c.roundRect(x, grid_top - head_h, col_w, head_h, 2, stroke=0, fill=1)
+        c.setFillColorRGB(1, 1, 1)
+        c.setFont("Helvetica-Bold", 10)
+        c.drawCentredString(x + col_w / 2, grid_top - 12, meta["name"].upper())
+        c.setFont("Helvetica", 8.5)
+        c.drawCentredString(x + col_w / 2, grid_top - 23, meta["label"])
+        y = grid_top - head_h - 6
+        for it in sorted(day["items"], key=_sort_key):
+            status = item_status(it)
+            lines = _tile_lines(it)
+            h = len(lines) * lh + 2 * pad
+            if status == "existing":
+                fill, ink = GRAY_FILL, GRAY_TEXT
+            elif status == "priority":
+                fill, ink = RED, (1, 1, 1)
+            else:
+                fill, ink = TEAL, (1, 1, 1)
+            c.setFillColorRGB(*fill)
+            c.roundRect(x, y - h, col_w, h, 2, stroke=0, fill=1)
+            ty = y - pad - fs * 0.92
+            for text, bold, struck, muted in lines:
+                c.setFont("Helvetica-Bold" if bold else "Helvetica", fs)
+                c.setFillColorRGB(*(MUTED if (muted and status == "existing") else ink))
+                c.drawString(x + 4, ty, text)
+                if struck:
+                    w = c.stringWidth(text, "Helvetica", fs)
+                    c.setStrokeColorRGB(*GRAY_TEXT)
+                    c.setLineWidth(0.7)
+                    c.line(x + 4, ty + fs * 0.3, x + 4 + w, ty + fs * 0.3)
+                ty -= lh
+            y -= h + 4
+
+    # legend
+    lx, ly = margin, margin + 6
+    for label, fill in (("Scheduled shifts", GRAY_FILL), ("Added shifts", TEAL), ("High Priority", RED)):
+        c.setFillColorRGB(*fill)
+        c.roundRect(lx, ly, 14, 10, 2, stroke=0, fill=1)
+        c.setFillColorRGB(*GRAY_TEXT)
+        c.setFont("Helvetica", 9)
+        c.drawString(lx + 19, ly + 1.5, label)
+        lx += 19 + c.stringWidth(label, "Helvetica", 9) + 22
+
+
+def _sort_key(item):
+    return (item["start"] if item["start"] is not None else 24 * 60)
+
+
+def sorted_items(items):
+    return sorted(items, key=_sort_key)
+
+
+# ==========================================
+# ON-SCREEN PREVIEW OF A SCHEDULE (matches the PDF)
+# ==========================================
+
+def schedule_html(review, cg) -> str:
+    """The Send-tab view of one caregiver's week, as a block of HTML."""
+    from html import escape
+    cols = []
+    for day, meta in zip(cg["days"], review["days"]):
+        tiles = []
+        for it in sorted_items(day["items"]):
+            status = item_status(it)
+            bg, ink, sub = {"existing": ("#E3E6E8", "#26323A", "#5F6B73"),
+                            "added": ("#1D5066", "#FFFFFF", "#D3E4EC"),
+                            "priority": ("#9B1C1C", "#FFFFFF", "#F3D3D3")}[status]
+            was = ""
+            if changed_time(it):
+                was = (f'<div style="text-decoration:line-through;color:{sub};font-size:.8em">'
+                       f'{escape(fmt_range(it["orig_start"], it["orig_end"]))}</div>')
+            tiles.append(
+                f'<div style="background:{bg};color:{ink};border-radius:3px;padding:6px 8px;margin-bottom:6px;line-height:1.3">'
+                f'{was}<div style="font-weight:700">{escape(fmt_range(it["start"], it["end"]))}</div>'
+                f'<div>{escape(it["client"])}</div><div style="color:{sub};font-size:.88em">{escape(it["city"] or "")}</div></div>')
+        cols.append(
+            '<div style="min-width:0"><div style="background:#1D5066;color:#fff;border-radius:3px;text-align:center;'
+            f'padding:5px 0;margin-bottom:6px;font-weight:700;letter-spacing:.05em">{escape(meta["name"]).upper()}'
+            f'<div style="font-weight:400;font-size:.85em;letter-spacing:0">{escape(meta["label"])}</div></div>{"".join(tiles)}</div>')
+    legend = "".join(
+        f'<span style="display:inline-flex;align-items:center;gap:6px;margin-right:20px">'
+        f'<span style="width:14px;height:10px;border-radius:2px;background:{c};display:inline-block"></span>{t}</span>'
+        for t, c in (("Scheduled shifts", "#E3E6E8"), ("Added shifts", "#1D5066"), ("High Priority", "#9B1C1C")))
+    return (
+        '<div style="background:#fff;border:1px solid #D9DEE2;border-radius:4px;padding:18px 20px">'
+        '<div style="display:flex;justify-content:space-between;align-items:flex-end;border-bottom:2px solid #1D5066;padding-bottom:8px;margin-bottom:12px">'
+        f'<div><div style="font-size:1.5rem;font-weight:700;color:#1D5066">{escape(cg["name"])}</div>'
+        f'<div style="color:#6B6B6B">{escape(week_title(review["week_start"]))}</div></div>'
+        '<div style="font-weight:700;color:#1D5066;letter-spacing:.06em;font-size:.8rem">STONEBRIDGE HOME CARE SOLUTIONS</div></div>'
+        f'<div style="display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px">{"".join(cols)}</div>'
+        f'<div style="margin-top:12px;font-size:.88rem;color:#26323A">{legend}</div></div>')
