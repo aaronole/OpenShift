@@ -192,24 +192,25 @@ def _login_form_submit(session, resp, username: str, password: str, waiter):
         waiter.send(session, "POST", action, data=data)
 
 
-def login_and_fetch_weekly(username: str, password: str, weeks: int = 1, waiter=None):
+def login_and_fetch_weekly(username: str, password: str, weeks: int = 1, waiter=None, url: str = None):
     """
     Log into WellSky the way a browser would and return
     (logged-in requests.Session, weekly schedule HTML).
     weeks: 0 = current week, 1 = next week, 2 = two weeks out.
     """
     waiter = waiter or Waiter()
+    url = url or WEEKLY_URL
     session = requests.Session()
     session.headers["User-Agent"] = "Mozilla/5.0 (StonebridgeFillsMaker)"
 
     waiter.say("Logging into WellSky...")
     try:
-        resp = waiter.send(session, "GET", WEEKLY_URL, params={"weeks": weeks})
+        resp = waiter.send(session, "GET", url, params={"weeks": weeks})
         resp.raise_for_status()
         if not looks_like_schedule(resp):
             _login_form_submit(session, resp, username, password, waiter)
             waiter.say("Fetching the schedule...")
-            resp = waiter.send(session, "GET", WEEKLY_URL, params={"weeks": weeks})
+            resp = waiter.send(session, "GET", url, params={"weeks": weeks})
             resp.raise_for_status()
     except requests.RequestException as e:
         raise FillsError(f"Couldn't reach WellSky: {e}") from e
