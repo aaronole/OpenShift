@@ -56,7 +56,7 @@ st.markdown(
     <style>
     @import url('https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@600;700&display=swap');
     #MainMenu, footer {visibility: hidden;}
-    .block-container {max-width: 1500px; padding-top: 1.5rem; padding-bottom: 3rem;}
+    .block-container {max-width: 1500px; padding-top: 5rem; padding-bottom: 2rem;}
 
     .sb-header {display:flex; align-items:center; justify-content:space-between; gap:24px; flex-wrap:wrap;
                 padding-bottom:1rem; margin-bottom:1.2rem; border-bottom:1px solid #D9DEE2;}
@@ -143,7 +143,7 @@ def go(step):
 
 
 def reset_all():
-    for k in ("dataset", "picked", "plan", "review", "html_debug"):
+    for k in ("dataset", "picked", "plan", "review", "weeks"):
         ss.pop(k, None)
     go("select")
 
@@ -154,6 +154,16 @@ render_header(ss["step"])
 # ==========================================
 # 1 · SELECT
 # ==========================================
+def show_error(e, what):
+    if isinstance(e, core.FillsError):
+        st.error(str(e))
+    else:
+        log.exception("%s failed", what)
+        st.error(f"Something went wrong {what}. Please try again.")
+        with st.expander("Technical details (send these to your manager)"):
+            st.code(f"{type(e).__name__}: {e}\n\n{traceback.format_exc()}")
+
+
 def select_step():
     with st.container(border=True):
         st.subheader("Week")
@@ -163,55 +173,51 @@ def select_step():
                                       index=list(core.WEEK_OPTIONS).index(core.DEFAULT_WEEK),
                                       label_visibility="collapsed")
         with c2:
-            load = st.button("Load schedule from WellSky", type="primary" if "dataset" not in ss else "secondary")
+            load = st.button("Load caregivers from WellSky", type="primary" if "dataset" not in ss else "secondary")
 
         if load:
             status = st.status("Working with WellSky...", expanded=True)
             try:
-                dataset, html = mc.load_week(WELLSKY_USERNAME, WELLSKY_PASSWORD, core.WEEK_OPTIONS[week_label],
-                                             client_file=ss.get("client_override"), progress=status.write)
-                ss["dataset"], ss["html_debug"] = dataset, html
-                ss["picked"] = []
-                status.update(label="Schedule loaded", state="complete", expanded=False)
-            except core.FillsError as e:
-                status.update(label="Couldn't finish", state="error", expanded=False)
-                st.error(str(e))
+                weeks = core.WEEK_OPTIONS[week_label]
+                ss["dataset"] = mc.load_caregivers(WELLSKY_USERNAME, WELLSKY_PASSWORD, weeks, progress=status.write)
+                ss["weeks"], ss["picked"] = weeks, []
+                status.update(label="Caregivers loaded", state="complete", expanded=False)
             except Exception as e:
-                log.exception("Load schedule failed")
                 status.update(label="Couldn't finish", state="error", expanded=False)
-                st.error("Something went wrong loading the schedule. Please try again.")
-                with st.expander("Technical details (send these to your manager)"):
-                    st.code(f"{type(e).__name__}: {e}\n\n{traceback.format_exc()}")
+                show_error(e, "loading the caregivers")
 
     dataset = ss.get("dataset")
     if dataset:
+        names = {c["id"]: c["name"] for c in dataset["caregivers"]}
         with st.container(border=True):
             st.subheader("Caregivers")
-            if not dataset["caregivers"]:
-                st.warning("The schedule loaded, but no caregiver names were found on the shifts. "
-                           "Open the details below and send them to your manager.")
             picked = st.multiselect(
-                "Caregivers", options=dataset["caregivers"], default=ss.get("picked", []),
-                placeholder="Search for a caregiver…", label_visibility="collapsed",
+                "Caregivers", options=list(names), default=[p for p in ss.get("picked", []) if p in names],
+                format_func=lambda cid: names[cid], placeholder="Search for a caregiver…",
+                label_visibility="collapsed",
                 help="Type to search. Pick as many caregivers as you want to build schedules for.",
             )
             ss["picked"] = picked
-            st.caption(f"{len(dataset['open_shifts'])} open shifts and {len(dataset['scheduled'])} scheduled shifts "
-                       f"loaded for {mc.week_title(dataset['week_start']).lower()}.")
+            st.caption(f"{len(names)} caregivers for {mc.week_title(dataset['week_start']).lower()}.")
             if st.button("READY", type="primary", disabled=not picked):
+                if "open_shifts" not in dataset:          # (sample data already has them)
+                    status = st.status("Loading open shifts and client details...", expanded=True)
+                    try:
+                        dataset.update(mc.load_open_shifts(WELLSKY_USERNAME, WELLSKY_PASSWORD,
+                                                           ss.get("weeks", 1), progress=status.write))
+                        status.update(label="Open shifts loaded", state="complete", expanded=False)
+                    except Exception as e:
+                        status.update(label="Couldn't finish", state="error", expanded=False)
+                        show_error(e, "loading the open shifts")
+                        return
                 go("build")
                 st.rerun()
 
-    with st.expander("Sample data and troubleshooting"):
-        if st.button("Use sample data (no WellSky)"):
+    with st.expander("Sample data"):
+        st.caption("Try the whole app with made-up caregivers and shifts, without using WellSky.")
+        if st.button("Use sample data"):
             ss["dataset"], ss["picked"] = mc.demo_dataset(), []
-            ss["html_debug"] = ""
             st.rerun()
-        if ss.get("html_debug"):
-            st.caption("How WellSky marks up one assigned shift (helps confirm caregiver names are read correctly):")
-            st.code(mc.diagnose_html(ss["html_debug"]) or "No assigned shifts found.", language="html")
-        up = st.file_uploader("Clients.xlsx (optional)", type=["xlsx"], key="client_override",
-                              help="Normally not needed. If supplied, it's used instead of WellSky's client report.")
 
 
 # ==========================================
@@ -219,17 +225,16 @@ def select_step():
 # ==========================================
 def build_step():
     dataset, picked = ss["dataset"], ss["picked"]
-    st.caption("Drag open shifts (or click them) onto a caregiver's week. Drag the shifts in the caregiver's week "
-               "to reorder them. Exact times come next; for now only the order matters.")
-    value = board(mode="build", data=mc.board_data(dataset, picked), session=f"b{ss['sid']}",
+    value = board(mode="build", data=mc.board_data(dataset, picked, ss.get("plan")), session=f"b{ss['sid']}",
                   key=f"board_build_{ss['sid']}", default=None)
-    cols = st.columns([1, 1, 6])
-    if cols[0].button("Back"):
+    action = (value or {}).get("action")
+    if value and action:
+        ss["plan"] = value.get("plan")
+    if action == "back":
         go("select")
         st.rerun()
-    if cols[1].button("READY", type="primary"):
-        plan = (value or {}).get("plan")
-        ss["review"] = mc.build_review(dataset, picked, plan)
+    elif action == "ready":
+        ss["review"] = mc.build_review(dataset, picked, value.get("plan"))
         go("review")
         st.rerun()
 
@@ -256,15 +261,13 @@ def apply_edits(review, value):
 
 
 def review_step():
-    st.caption("Grey shifts are already scheduled; teal shifts are the ones you're offering. "
-               "A red dot means no time fit, so please set one. Click any time to change it.")
     value = board(mode="review", data=ss["review"], session=f"r{ss['sid']}",
                   key=f"board_review_{ss['sid']}", default=None)
-    cols = st.columns([1, 1, 6])
-    if cols[0].button("Back"):
+    action = (value or {}).get("action")
+    if action == "back":
         go("build")
         st.rerun()
-    if cols[1].button("READY", type="primary"):
+    elif action == "ready":
         ss["review"] = apply_edits(ss["review"], value)
         go("send")
         st.rerun()
