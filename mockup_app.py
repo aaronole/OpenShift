@@ -56,18 +56,24 @@ st.markdown(
     <style>
     @import url('https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@600;700&display=swap');
     #MainMenu, footer {visibility: hidden;}
-    .block-container {max-width: 1500px; padding-top: 5rem; padding-bottom: 2rem;}
+    /* Streamlit's own top bar is 3.75rem tall and sits on top of the page, so the content starts just below it */
+    .block-container {max-width: 1500px; padding-top: 4rem; padding-bottom: 0.75rem;}
 
-    .sb-header {display:flex; align-items:center; justify-content:space-between; gap:24px; flex-wrap:wrap;
-                padding-bottom:1rem; margin-bottom:1.2rem; border-bottom:1px solid #D9DEE2;}
-    .sb-header .left {display:flex; align-items:center; gap:22px;}
-    .sb-logo {height:64px; width:auto;}
-    .sb-header h1 {font-family:'Source Sans 3','Source Sans Pro',sans-serif; font-weight:700; font-size:1.7rem;
-                   letter-spacing:0.01em; text-transform:uppercase; color:#1D5066; padding:0; margin:0;}
-    .sb-steps {display:flex; gap:6px; font-size:0.8rem; font-weight:600; letter-spacing:0.08em; text-transform:uppercase;}
-    .sb-steps span {padding:6px 14px; border:1px solid #D9DEE2; border-radius:3px; background:#fff; color:#6B7780;}
+    .sb-left {display:flex; align-items:center; gap:20px;}
+    .sb-logo {height:56px; width:auto;}
+    .sb-left h1 {font-family:'Source Sans 3','Source Sans Pro',sans-serif; font-weight:700; font-size:1.6rem;
+                 letter-spacing:0.01em; text-transform:uppercase; color:#1D5066; padding:0; margin:0; line-height:1.1;}
+    .sb-steps {display:flex; gap:6px; justify-content:flex-end; font-size:0.78rem; font-weight:600;
+               letter-spacing:0.08em; text-transform:uppercase; white-space:nowrap;}
+    .sb-steps span {padding:6px 12px; border:1px solid #D9DEE2; border-radius:3px; background:#fff; color:#6B7780;}
     .sb-steps span.on {background:#1D5066; border-color:#1D5066; color:#fff;}
     .sb-steps span.done {color:#1D5066; border-color:#1D5066;}
+    .sb-rule {border-bottom:1px solid #D9DEE2; margin:0.6rem 0 0.9rem;}
+    .block-container .stButton > button {padding:0.4rem 1rem;}
+
+    /* caregiver chips in Stonebridge teal */
+    span[data-baseweb="tag"] {background-color:#1D5066 !important; color:#fff !important; border-radius:3px;}
+    span[data-baseweb="tag"] span, span[data-baseweb="tag"] svg {color:#fff !important; fill:#fff !important;}
 
     h3 {font-size:0.8rem !important; font-weight:600 !important; letter-spacing:0.16em; text-transform:uppercase;
         color:#6B6B6B !important; padding-bottom:0.4rem !important;}
@@ -90,22 +96,34 @@ st.markdown(
 STEPS = [("select", "1 · Select"), ("build", "2 · Build"), ("review", "3 · Review"), ("send", "4 · Send")]
 
 
-def render_header(step):
+def brand_html():
     try:
         b64 = base64.b64encode(LOGO_PATH.read_bytes()).decode()
         logo = f'<img class="sb-logo" src="data:image/png;base64,{b64}" alt="Stonebridge Home Care Solutions">'
     except OSError:
         logo = ""
+    return f'<div class="sb-left">{logo}<h1>{APP_TITLE}</h1></div>'
+
+
+def steps_html(step):
     order = [k for k, _ in STEPS]
     chips = ""
     for k, label in STEPS:
         cls = "on" if k == step else ("done" if order.index(k) < order.index(step) else "")
         chips += f'<span class="{cls}">{label}</span>'
-    st.markdown(
-        f'<div class="sb-header"><div class="left">{logo}<h1>{APP_TITLE}</h1></div>'
-        f'<div class="sb-steps">{chips}</div></div>',
-        unsafe_allow_html=True,
-    )
+    return f'<div class="sb-steps">{chips}</div>'
+
+
+def render_header(step, can_next=True):
+    """Logo, the four steps, and Back / READY, which stay in the same spot on every step."""
+    c1, c2, c3, c4 = st.columns([3.3, 3.9, 1, 1.3], vertical_alignment="center")
+    c1.markdown(brand_html(), unsafe_allow_html=True)
+    c2.markdown(steps_html(step), unsafe_allow_html=True)
+    back = c3.button("Back", key="hdr_back", disabled=(step == "select"), use_container_width=True)
+    nxt = c4.button("START OVER" if step == "send" else "READY", key="hdr_next", type="primary",
+                    disabled=not can_next, use_container_width=True)
+    st.markdown('<div class="sb-rule"></div>', unsafe_allow_html=True)
+    return back, nxt
 
 
 # ==========================================
@@ -121,7 +139,8 @@ def check_password():
 
 
 if not st.session_state.get("authed"):
-    render_header("select")
+    st.markdown(brand_html(), unsafe_allow_html=True)
+    st.markdown('<div class="sb-rule"></div>', unsafe_allow_html=True)
     left, _ = st.columns([1, 2])
     with left:
         st.text_input("Password", type="password", key="password_input", on_change=check_password)
@@ -137,18 +156,28 @@ ss.setdefault("step", "select")
 ss.setdefault("sid", 0)
 
 
+NEXT_WEEK = core.WEEK_OPTIONS["Next week"]
+
+
 def go(step):
     ss["step"] = step
     ss["sid"] += 1          # tells the board to start fresh with its new data
 
 
 def reset_all():
-    for k in ("dataset", "picked", "plan", "review", "weeks"):
+    for k in ("dataset", "picked_ms", "plan", "review", "weeks", "load_error"):
         ss.pop(k, None)
     go("select")
 
 
-render_header(ss["step"])
+def board_value(kind):
+    """The board's latest arrangement (it lives in the browser and is sent back on every change)."""
+    return ss.get(f"board_{kind}_{ss['sid']}")
+
+
+step = ss["step"]
+can_next = (bool(ss.get("picked_ms")) and "dataset" in ss) if step == "select" else True
+back_clicked, next_clicked = render_header(step, can_next)
 
 
 # ==========================================
@@ -164,79 +193,88 @@ def show_error(e, what):
             st.code(f"{type(e).__name__}: {e}\n\n{traceback.format_exc()}")
 
 
-def select_step():
-    with st.container(border=True):
-        st.subheader("Week")
-        c1, c2 = st.columns([2, 3])
-        with c1:
-            week_label = st.selectbox("Week", options=list(core.WEEK_OPTIONS),
-                                      index=list(core.WEEK_OPTIONS).index(core.DEFAULT_WEEK),
-                                      label_visibility="collapsed")
-        with c2:
-            load = st.button("Load caregivers from WellSky", type="primary" if "dataset" not in ss else "secondary")
+def load_caregivers_now():
+    status = st.status("Loading caregivers from WellSky...", expanded=True)
+    try:
+        ss["dataset"] = mc.load_caregivers(WELLSKY_USERNAME, WELLSKY_PASSWORD, NEXT_WEEK, progress=status.write)
+        ss["weeks"] = NEXT_WEEK
+        ss.pop("picked_ms", None)
+        ss.pop("load_error", None)
+        status.update(label="Caregivers loaded", state="complete", expanded=False)
+        return True
+    except Exception as e:
+        status.update(label="Couldn't finish", state="error", expanded=False)
+        ss["load_error"] = str(e) if isinstance(e, core.FillsError) else "Something went wrong loading the caregivers."
+        show_error(e, "loading the caregivers")
+        return False
 
-        if load:
-            status = st.status("Working with WellSky...", expanded=True)
-            try:
-                weeks = core.WEEK_OPTIONS[week_label]
-                ss["dataset"] = mc.load_caregivers(WELLSKY_USERNAME, WELLSKY_PASSWORD, weeks, progress=status.write)
-                ss["weeks"], ss["picked"] = weeks, []
-                status.update(label="Caregivers loaded", state="complete", expanded=False)
-            except Exception as e:
-                status.update(label="Couldn't finish", state="error", expanded=False)
-                show_error(e, "loading the caregivers")
 
-    dataset = ss.get("dataset")
-    if dataset:
-        names = {c["id"]: c["name"] for c in dataset["caregivers"]}
-        with st.container(border=True):
-            st.subheader("Caregivers")
-            picked = st.multiselect(
-                "Caregivers", options=list(names), default=[p for p in ss.get("picked", []) if p in names],
-                format_func=lambda cid: names[cid], placeholder="Search for a caregiver…",
-                label_visibility="collapsed",
-                help="Type to search. Pick as many caregivers as you want to build schedules for.",
-            )
-            ss["picked"] = picked
-            st.caption(f"{len(names)} caregivers for {mc.week_title(dataset['week_start']).lower()}.")
-            if st.button("READY", type="primary", disabled=not picked):
-                if "open_shifts" not in dataset:          # (sample data already has them)
-                    status = st.status("Loading open shifts and client details...", expanded=True)
-                    try:
-                        dataset.update(mc.load_open_shifts(WELLSKY_USERNAME, WELLSKY_PASSWORD,
-                                                           ss.get("weeks", 1), progress=status.write))
-                        status.update(label="Open shifts loaded", state="complete", expanded=False)
-                    except Exception as e:
-                        status.update(label="Couldn't finish", state="error", expanded=False)
-                        show_error(e, "loading the open shifts")
-                        return
-                go("build")
+def select_step(next_clicked):
+    if "dataset" not in ss:
+        if ss.get("load_error"):
+            st.error(ss["load_error"])
+            if st.button("Try again"):
+                ss.pop("load_error", None)
                 st.rerun()
+        elif load_caregivers_now():
+            st.rerun()
+        st.stop()
+
+    dataset = ss["dataset"]
+    names = {c["id"]: c["name"] for c in dataset["caregivers"]}
+    with st.container(border=True):
+        st.subheader("Caregivers")
+        st.multiselect(
+            "Caregivers", options=list(names), key="picked_ms",
+            format_func=lambda cid: names[cid], placeholder="Search for a caregiver…",
+            label_visibility="collapsed",
+            help="Type to search. Pick as many caregivers as you want to build schedules for.",
+        )
+        st.caption(f"{len(names)} caregivers for the week of {mc.week_range(dataset['week_start'])}.")
+        if st.button("Reload list", key="reload"):
+            ss.pop("dataset", None)
+            st.rerun()
+
+        if next_clicked:
+            ss["picked"] = list(ss.get("picked_ms", []))
+            if "open_shifts" not in dataset:          # (sample data already has them)
+                status = st.status("Loading open shifts and client details...", expanded=True)
+                try:
+                    dataset.update(mc.load_open_shifts(WELLSKY_USERNAME, WELLSKY_PASSWORD,
+                                                       ss.get("weeks", NEXT_WEEK), progress=status.write))
+                    status.update(label="Open shifts loaded", state="complete", expanded=False)
+                except Exception as e:
+                    status.update(label="Couldn't finish", state="error", expanded=False)
+                    show_error(e, "loading the open shifts")
+                    return
+            go("build")
+            st.rerun()
 
     with st.expander("Sample data"):
         st.caption("Try the whole app with made-up caregivers and shifts, without using WellSky.")
         if st.button("Use sample data"):
-            ss["dataset"], ss["picked"] = mc.demo_dataset(), []
+            ss["dataset"] = mc.demo_dataset()
+            ss.pop("picked_ms", None)
             st.rerun()
 
 
 # ==========================================
 # 2 · BUILD
 # ==========================================
-def build_step():
+def build_step(back_clicked, next_clicked):
     dataset, picked = ss["dataset"], ss["picked"]
-    value = board(mode="build", data=mc.board_data(dataset, picked, ss.get("plan")), session=f"b{ss['sid']}",
-                  key=f"board_build_{ss['sid']}", default=None)
-    action = (value or {}).get("action")
-    if value and action:
-        ss["plan"] = value.get("plan")
-    if action == "back":
-        go("select")
+    value = board_value("build")
+    if back_clicked or next_clicked:
+        if value and value.get("plan"):
+            ss["plan"] = value["plan"]
+        if back_clicked:
+            go("select")
+        else:
+            ss["review"] = mc.build_review(dataset, picked, ss.get("plan"))
+            go("review")
         st.rerun()
-    elif action == "ready":
-        ss["review"] = mc.build_review(dataset, picked, value.get("plan"))
-        go("review")
-        st.rerun()
+    board(mode="build", data=mc.board_data(dataset, picked, ss.get("plan")), session=f"b{ss['sid']}",
+          key=f"board_build_{ss['sid']}", default=None)
 
 
 # ==========================================
@@ -260,35 +298,30 @@ def apply_edits(review, value):
     return review
 
 
-def review_step():
-    value = board(mode="review", data=ss["review"], session=f"r{ss['sid']}",
-                  key=f"board_review_{ss['sid']}", default=None)
-    action = (value or {}).get("action")
-    if action == "back":
-        go("build")
+def review_step(back_clicked, next_clicked):
+    if back_clicked or next_clicked:
+        ss["review"] = apply_edits(ss["review"], board_value("review"))
+        go("build" if back_clicked else "send")
         st.rerun()
-    elif action == "ready":
-        ss["review"] = apply_edits(ss["review"], value)
-        go("send")
-        st.rerun()
+    board(mode="review", data=ss["review"], session=f"r{ss['sid']}",
+          key=f"board_review_{ss['sid']}", default=None)
 
 
 # ==========================================
 # 4 · SEND
 # ==========================================
-def send_step():
-    review = ss["review"]
-    top = st.columns([1, 1, 1, 5])
-    if top[0].button("Back"):
+def send_step(back_clicked, next_clicked):
+    if back_clicked:
         go("review")
         st.rerun()
-    if top[1].button("Start over"):
+    if next_clicked:
         reset_all()
         st.rerun()
-    if len(review["caregivers"]) > 1:
-        top[2].download_button("Save all (.pdf)", data=mc.schedule_pdf(review), file_name="Schedules.pdf",
-                               mime="application/pdf", key="pdf_all")
 
+    review = ss["review"]
+    if len(review["caregivers"]) > 1:
+        st.download_button("Save all (.pdf)", data=mc.schedule_pdf(review), file_name="Schedules.pdf",
+                           mime="application/pdf", key="pdf_all")
     for cg in review["caregivers"]:
         with st.container(border=True):
             st.download_button("Save as PDF", data=mc.schedule_pdf(review, [cg["id"]]),
@@ -297,4 +330,11 @@ def send_step():
             st.markdown(mc.schedule_html(review, cg), unsafe_allow_html=True)
 
 
-{"select": select_step, "build": build_step, "review": review_step, "send": send_step}[ss["step"]]()
+if step == "select":
+    select_step(next_clicked)
+elif step == "build":
+    build_step(back_clicked, next_clicked)
+elif step == "review":
+    review_step(back_clicked, next_clicked)
+else:
+    send_step(back_clicked, next_clicked)
