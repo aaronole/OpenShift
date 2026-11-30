@@ -60,9 +60,23 @@ input[type=checkbox]{accent-color:var(--teal);width:16px;height:16px}
 .ins-before{box-shadow:0 -3px 0 0 var(--amber)}
 .ins-end{box-shadow:inset 0 -3px 0 0 var(--amber)}
 .hint{color:var(--muted);font-size:.84rem}
+html,body{overscroll-behavior:contain}
+body.fit{overflow:hidden}
+.board .top,.board .bot{overscroll-behavior:contain}
+.seg3{display:inline-flex;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#fff}
+.seg3 button{border:0;background:#fff;color:var(--ink);font:inherit;font-size:1rem;padding:8px 22px;white-space:nowrap}
+.seg3 button+button{border-left:1px solid var(--line)}
+.seg3 button:not(.on):hover{background:#F4F7F7}
+.seg3 button.on{background:#E3ECEA;color:#2E5560;box-shadow:inset 0 0 0 1px #2E5560}
+.hdr-r{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+details.miss{position:relative}
+details.miss summary{list-style:none;cursor:pointer;color:var(--amber);font-weight:600;font-size:.86rem;border:1px solid var(--amber);background:var(--amber-tint);border-radius:999px;padding:4px 12px}
+details.miss summary::-webkit-details-marker{display:none}
+details.miss .pop{position:absolute;right:0;top:calc(100% + 6px);z-index:30;background:#fff;border:1px solid var(--line);border-radius:4px;box-shadow:0 6px 18px rgba(0,0,0,.14);padding:10px 14px;min-width:220px;max-height:260px;overflow:auto;font-size:.86rem}
+details.miss .pop b{display:block;margin-bottom:4px;color:var(--ink)}
 .board{display:flex;flex-direction:column;height:100vh;gap:10px}
 .board .top{flex:1;min-height:0;overflow:auto}
-.board .bot{flex:none;max-height:54%;overflow:auto;margin-bottom:2px}
+.board .bot{flex:none;max-height:46%;overflow:auto;margin-bottom:2px}
 .board .panel{margin-bottom:0}
 .ph.sticky{position:sticky;top:0;z-index:6;background:var(--card)}
 .acts{display:flex;gap:8px;align-items:center}
@@ -99,8 +113,13 @@ function send(type, data){ window.parent.postMessage(Object.assign({isStreamlitM
 function emit(value){ send('streamlit:setComponentValue', {value:value, dataType:'json'}); }
 function frameHeight(){
   if(S && S.mode==='build'){
-    var ph=900; try{ ph=window.parent.innerHeight||900; }catch(e){}
-    return Math.max(560, ph-215);          // whole board fits on screen; only the open shifts scroll
+    var ph=900, top=210;
+    try{
+      ph=window.parent.innerHeight||900;
+      var sc=window.parent.document.querySelector('[data-testid="stMain"], section.main');
+      top=window.frameElement.getBoundingClientRect().top+(sc?sc.scrollTop:0);
+    }catch(e){}
+    return Math.max(520, Math.floor(ph-top-14));   // exactly the space left on screen, so the page itself never scrolls
   }
   var r=document.getElementById('root'); return Math.ceil(r.offsetHeight)+12;
 }
@@ -137,7 +156,7 @@ function init(a){
   S = {session:a.session, mode:a.mode, data:a.data, cur:0};
   if(S.mode==='build'){
     var d=S.data;
-    S.regionsOn={}; d.regions.forEach(function(r){S.regionsOn[r]=true;});
+    S.region=d.regions[0];
     S.multi=false;
     S.openById={}; d.open_shifts.forEach(function(o){S.openById[o.id]=o;});
     S.schedById={}; S.plan={};
@@ -178,14 +197,19 @@ function assignedCount(ref){
 }
 function buildHtml(){
   var d=S.data, cg=d.caregivers[S.cur];
-  var filt = d.regions.map(function(r){
-    return '<label><input type="checkbox" data-region="'+esc(r)+'" '+(S.regionsOn[r]?'checked':'')+'> '+esc(r)+'</label>';
-  }).join('');
+  var filt = '<div class="seg3" role="radiogroup" aria-label="Area">'+d.regions.map(function(r){
+    return '<button role="radio" aria-checked="'+(S.region===r)+'" class="'+(S.region===r?'on':'')+'" data-region="'+esc(r)+'">'+esc(r)+'</button>';
+  }).join('')+'</div>';
+  var miss=d.missing_area||[];
+  if(miss.length){
+    filt+='<details class="miss"><summary>⚠ '+miss.length+' client'+(miss.length>1?'s':'')+' missing an area tag</summary>'+
+      '<div class="pop"><b>These clients’ open shifts are hidden:</b>'+miss.map(esc).join('<br>')+'</div></details>';
+  }
   var shown=0;
   var cols=d.days.map(function(day){
     var tiles=d.open_shifts.filter(function(o){
       if(o.date!==day.date) return false;
-      if(!o.regions.some(function(r){return S.regionsOn[r];})) return false;
+      if(o.regions.indexOf(S.region)<0) return false;
       var n=assignedCount(o.id);
       if(n>0 && !S.multi) return false;
       return true;
@@ -212,7 +236,7 @@ function buildHtml(){
       refs.map(function(r){ return stileHtml(r, day.date); }).join('')+'</div>';
   }).join('');
 
-  return '<div class="board"><div class="top"><div id="flash" class="hint" style="display:none;margin:0 0 8px;color:#B3261E;font-weight:600"></div><div class="panel"><div class="ph sticky"><h2>Open shifts</h2><div class="filters">'+filt+'</div></div>'+
+  return '<div class="board"><div class="top"><div id="flash" class="hint" style="display:none;margin:0 0 8px;color:#B3261E;font-weight:600"></div><div class="panel"><div class="ph sticky"><h2>Open shifts</h2><div class="hdr-r">'+filt+'</div></div>'+
     '<div class="grid">'+cols+'</div>'+
     '<div class="optbar"><label class="switch"><input type="checkbox" id="multi" '+(S.multi?'checked':'')+'> Add Shifts to Multiple Schedules</label>'+
     '<span class="key"><span class="sw" style="background:var(--teal-tint);border-color:var(--teal)"></span>Open</span>'+
@@ -222,7 +246,7 @@ function buildHtml(){
     '<button class="nav" data-step="-1" '+(S.cur===0?'disabled':'')+' aria-label="Previous caregiver">‹</button>'+
     '<div class="name">'+esc(cg.name)+'</div>'+
     '<button class="nav" data-step="1" '+(S.cur===d.caregivers.length-1?'disabled':'')+' aria-label="Next caregiver">›</button></div>'+
-    '<div class="pills">'+pills+'</div><div class="acts"><button class="btn" data-act="back">Back</button><button class="btn main" data-act="ready">READY</button></div></div><div class="grid" id="sched">'+bottom+'</div></div></div></div>';
+    '<div class="pills">'+pills+'</div></div><div class="grid" id="sched">'+bottom+'</div></div></div></div>';
 }
 function stileHtml(ref, date){
   var o=S.openById[ref];
@@ -298,7 +322,7 @@ function reviewHtml(){
     '<button class="nav" data-step="-1" '+(S.cur===0?'disabled':'')+' aria-label="Previous caregiver">‹</button>'+
     '<div class="name">'+esc(cg.name)+'</div>'+
     '<button class="nav" data-step="1" '+(S.cur===r.caregivers.length-1?'disabled':'')+' aria-label="Next caregiver">›</button></div>'+
-    '<div class="pills">'+pills+'</div><div class="acts"><button class="btn" data-act="back">Back</button><button class="btn main" data-act="ready">READY</button></div></div><div class="grid">'+cols+'</div>'+
+    '<div class="pills">'+pills+'</div></div><div class="grid">'+cols+'</div>'+
     '<div class="legend"><span class="key"><span class="sw" style="background:var(--gray);border-color:var(--line)"></span>Scheduled</span>'+
     '<span class="key"><span class="sw" style="background:var(--teal);border-color:var(--teal)"></span>Added</span>'+
     '<span class="key"><span class="sw" style="background:var(--red);border-color:var(--red)"></span>High Priority</span>'+
@@ -339,6 +363,7 @@ function render(){
   if(!S) return;
   var scroll=window.scrollY, tops={};
   ['top','bot'].forEach(function(c){ var el=root.querySelector('.'+c); if(el) tops[c]=el.scrollTop; });
+  document.body.classList.toggle('fit', S.mode==='build');
   root.innerHTML=(S.mode==='build'?buildHtml():reviewHtml());
   window.scrollTo(0,scroll);
   Object.keys(tops).forEach(function(c){ var el=root.querySelector('.'+c); if(el) el.scrollTop=tops[c]; });
@@ -354,6 +379,7 @@ root.addEventListener('click', function(e){
   if((el=t.closest('[data-step]'))){ S.cur+=parseInt(el.dataset.step,10); S.editing=null; S.err=''; render(); return; }
   if((el=t.closest('.pill'))){ S.cur=parseInt(el.dataset.cg,10); S.editing=null; S.err=''; render(); return; }
   if(S.mode==='build'){
+    if((el=t.closest('[data-region]'))){ S.region=el.dataset.region; render(); return; }
     if((el=t.closest('[data-rm]'))){ removeRef(S.data.caregivers[S.cur].id, el.dataset.rm); emit({plan:S.plan, action:null}); render(); return; }
     if((el=t.closest('[data-top]')) && !S.justDragged){
       var o=S.openById[el.dataset.top]; addToCurrent(o.id, o.date); emit({plan:S.plan, action:null}); render(); return;
@@ -372,8 +398,7 @@ root.addEventListener('click', function(e){
 root.addEventListener('change', function(e){
   var t=e.target;
   if(S.mode==='build'){
-    if(t.dataset.region!==undefined){ S.regionsOn[t.dataset.region]=t.checked; render(); }
-    else if(t.id==='multi'){ S.multi=t.checked; render(); }
+    if(t.id==='multi'){ S.multi=t.checked; render(); }
   } else if(t.dataset.ed){
     var v=parseInt(t.value,10);
     if(t.dataset.ed==='ed-s'){ S.ed.s=v; S.ed.e=v+S.ed.dur; }         // moving the start keeps the shift the same length
