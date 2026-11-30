@@ -10,6 +10,7 @@ import io
 import json
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from urllib.parse import urljoin
 
@@ -221,6 +222,89 @@ def login_and_fetch_weekly(username: str, password: str, weeks: int = 1, waiter=
             "The WellSky login saved in the app may be wrong or expired."
         )
     return session, resp.text
+
+
+# ==========================================
+# CLIENT DETAILS FROM EACH CLIENT'S WELLSKY PROFILE
+# ==========================================
+# Much faster and more reliable than the Client Cities report: only the clients
+# with open shifts are looked up, a few at a time, and remembered for half a day.
+
+PROFILE_CACHE_SECONDS = 12 * 60 * 60
+PROFILE_WORKERS = 6
+_PROFILE_CACHE = {}          # client id -> (fetched at, {"city", "tags"})
+
+
+def parse_profile(html: str) -> dict:
+    """A client's profile page -> {"city": "Provo", "tags": "HHA, Medicaid, UC2, Utah County"}."""
+    soup = BeautifulSoup(html, "html.parser")
+    tags_el, city_el = soup.find(id="profile-tags"), soup.find(id="profile-city")
+    tags = re.sub(r"\s+", " ", tags_el.get_text(" ", strip=True)) if tags_el else ""
+    tags = re.sub(r"^\s*Tags:\s*", "", tags)
+    city = re.sub(r"\s+", " ", city_el.get_text(" ", strip=True)).split(",")[0].strip() if city_el else ""
+    return {"city": city, "tags": tags}
+
+
+def fetch_profile(session, client_id: str, waiter) -> dict:
+    cached = _PROFILE_CACHE.get(client_id)
+    if cached and time.time() - cached[0] < PROFILE_CACHE_SECONDS:
+        return cached[1]
+    try:
+        resp = waiter.send(session, "GET", f"{BASE_URL}/clients/{client_id}/")
+    except requests.RequestException as e:
+        raise FillsError(f"Couldn't reach WellSky: {e}") from e
+    if "login" in resp.url.lower():
+        raise FillsError("WellSky logged the app out while it was reading client profiles. Please try again.")
+    profile = parse_profile(resp.text) if resp.status_code == 200 else {"city": "", "tags": ""}
+    _PROFILE_CACHE[client_id] = (time.time(), profile)
+    return profile
+
+
+def fetch_profiles(session, client_ids, waiter) -> dict:
+    """{client id: {"city", "tags"}} for every id, a few at a time."""
+    ids = sorted(set(client_ids))
+    out, done = {}, 0
+
+    def one(cid):
+        w = Waiter()                 # its own helper, on the same overall clock
+        w.deadline = waiter.deadline
+        return cid, fetch_profile(session, cid, w)
+
+    waiter.say(f"Reading {len(ids)} client profiles...")
+    with ThreadPoolExecutor(max_workers=PROFILE_WORKERS) as pool:
+        for fut in as_completed([pool.submit(one, cid) for cid in ids]):
+            cid, prof = fut.result()
+            out[cid] = prof
+            done += 1
+            if done % 10 == 0 and done < len(ids):
+                waiter.say(f"Read {done} of {len(ids)} client profiles...")
+    return out
+
+
+def client_lookup_from_profiles(session, html: str, waiter) -> dict:
+    """
+    {(last, first): {"city", "tags"}} for every client on the weekly page who has
+    an open shift, read from each client's own profile.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    wanted = {}                      # (last, first) lowercase -> client id
+    for row in soup.find_all("tr", class_="sched_row"):
+        if not row.find("div", class_=has_shift_class):
+            continue
+        person = row.find("div", class_="person-name")
+        a_tag = person.find("a") if person else None
+        if not a_tag or "," not in a_tag.get_text():
+            continue
+        last, first = (x.strip() for x in a_tag.get_text(strip=True).split(",", 1))
+        cid = row.get("data-client-id") or ""
+        if not cid:
+            m = re.search(r"/clients/(\d+)", a_tag.get("href", "") or "")
+            cid = m.group(1) if m else ""
+        if cid.isdigit():
+            wanted[(last.lower(), first.lower())] = cid
+
+    profiles = fetch_profiles(session, wanted.values(), waiter)
+    return {name: profiles[cid] for name, cid in wanted.items() if profiles.get(cid, {}).get("tags") or profiles.get(cid, {}).get("city")}
 
 
 # ==========================================
@@ -545,7 +629,7 @@ def make_fills(selected: list[str], wellsky_username: str, wellsky_password: str
         "counts": {region_label: number_of_open_shifts},
         "unmatched": [clients on the schedule but not in the client list],
     }
-    The client list comes from WellSky's Client Cities report, unless a
+    Each client's city and area tags come from their WellSky profile, unless a
     Clients.xlsx file is supplied as a manual override.
 
     If WellSky is slow or briefly unavailable, requests are retried for up to
@@ -557,7 +641,11 @@ def make_fills(selected: list[str], wellsky_username: str, wellsky_password: str
     if client_file is not None:
         lookup = build_client_lookup(client_file)
     else:
-        lookup = fetch_client_lookup(session, waiter)
+        lookup = client_lookup_from_profiles(session, html, waiter)
+        if not lookup and "data-client-id" in html and "OPEN_SHIFT" in html:
+            # profiles gave nothing back (WellSky's page layout may have changed): use the slower report instead
+            waiter.say("Couldn't read the client profiles. Using WellSky's client report instead...")
+            lookup = fetch_client_lookup(session, waiter)
 
     waiter.say("Building the spreadsheets...")
     shifts, unmatched = extract_shifts(html, lookup, selected)
