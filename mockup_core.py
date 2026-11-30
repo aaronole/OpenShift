@@ -7,6 +7,8 @@ No Streamlit in here, so it can be tested on its own.
 
 import io
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 
 from bs4 import BeautifulSoup
@@ -24,13 +26,16 @@ DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 # TIME HELPERS
 # ==========================================
 
-_TIME_RE = re.compile(r"(\d{1,2})(?::(\d{2}))?\s*([aApP])(?:\.?[mM]\.?)?")
+_TIME_RE = re.compile(r"(\d{1,2})(?::(\d{2}))?\s*([aApP])?(?:\.?[mM]\.?)?")
 
 
 def parse_time_range(text: str):
-    """'9:00 AM - 1:00 PM', '9a-1p', '9:00am to 1:00pm' -> (540, 780), else None."""
-    found = _TIME_RE.findall(text or "")
+    """'9:00 AM - 1:00 PM', '9a-1p', '5:30-6:30a' -> (540, 780), else None."""
+    found = [m for m in _TIME_RE.findall(text or "") if m[1] or m[2]]
     if len(found) < 2:
+        return None
+    (h1, m1, a1), (h2, m2, a2) = found[0], found[1]
+    if not a2:
         return None
 
     def to_min(h, m, ap):
@@ -39,10 +44,15 @@ def parse_time_range(text: str):
             h += 12
         return h * 60 + int(m or 0)
 
-    (h1, m1, a1), (h2, m2, a2) = found[0], found[1]
-    start, end = to_min(h1, m1, a1), to_min(h2, m2, a2)
-    if end <= start:               # overnight or typo: treat as unknown end
-        end = start + 24 * 60 if end < start else start
+    end = to_min(h2, m2, a2)
+    if a1:
+        start = to_min(h1, m1, a1)
+    else:                                   # "5:30-6:30a": the first time shares the second's am/pm unless that runs backwards
+        start = to_min(h1, m1, a2)
+        if start > end:
+            start = to_min(h1, m1, "a" if a2.lower() == "p" else "p")
+    if end < start:
+        end += 24 * 60
     return start, end
 
 
@@ -85,67 +95,130 @@ def from_hhmm(text):
 
 
 # ==========================================
-# READING THE WEEKLY PAGE
+# READING THE WELLSKY PAGES
 # ==========================================
 
-_CAREGIVER_CLASS_HINTS = ("caregiver", "employee", "staff", "cg-name", "worker")
+CAREGIVERS_URL = core.BASE_URL + "/dashboard/live/weekly/caregivers/"
+PROFILE_CACHE_SECONDS = 12 * 60 * 60     # client city/tags rarely change, so reuse them for half a day
+PROFILE_WORKERS = 6                      # client profiles fetched at the same time
+_PROFILE_CACHE = {}                      # client id -> (fetched at, {"city", "tags"})
 
 
 def _clean_name(text: str) -> str:
-    text = re.sub(r"\s+", " ", text or "").strip(" ,-")
-    if "," in text:                              # "Last, First" -> "First Last"
+    """'Anderson, Collette' -> 'Collette Anderson'."""
+    text = re.sub(r"\s+", " ", (text or "").replace("\xa0", " ")).strip(" ,-")
+    if "," in text:
         last, first = (p.strip() for p in text.split(",", 1))
         text = f"{first} {last}".strip()
     return text
 
 
-def _event_caregiver(event):
-    """
-    Best guess at who a scheduled (not open) shift belongs to. WellSky's markup
-    for this hasn't been confirmed yet, so try the likely places in order.
-    """
-    for el in event.find_all(True):
-        classes = " ".join(el.get("class", [])).lower()
-        if any(h in classes for h in _CAREGIVER_CLASS_HINTS):
-            name = _clean_name(el.get_text(" ", strip=True))
-            if name:
-                return name
-    for attr in ("data-caregiver", "data-caregiver-name", "data-employee", "title"):
-        if event.get(attr):
-            name = _clean_name(event[attr])
-            if name and not _TIME_RE.search(name):
-                return name
-    text = event.get_text(" ", strip=True)
-    text = _TIME_RE.sub(" ", text)
-    text = re.sub(r"[-–—:]+", " ", text)
-    text = _clean_name(text)
-    return text or None
+def _client_short(text: str) -> str:
+    """'Smith, Jane' -> 'Jane S.'"""
+    if "," in text:
+        last, first = (p.strip() for p in text.split(",", 1))
+        return core.short_name(last, first)
+    return text
 
 
-def diagnose_html(html: str, limit: int = 2500) -> str:
-    """The raw markup of one scheduled (non-open) shift, to confirm how WellSky labels caregivers."""
+def _stamp(attr):
+    """'2026-12-06 05:30:00-0700' -> datetime (WellSky's own local clock time)."""
+    try:
+        return datetime.strptime(attr[:19], "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return None
+
+
+def _minutes(start_dt, end_dt):
+    """(start, end) as minutes after midnight of the start day."""
+    s = start_dt.hour * 60 + start_dt.minute
+    if end_dt is None:
+        return s, None
+    e = int((end_dt - start_dt.replace(hour=0, minute=0, second=0)).total_seconds() // 60)
+    return s, e
+
+
+def _week_start(dates):
+    earliest = min(dates)
+    return earliest - timedelta(days=(earliest.weekday() + 1) % 7)
+
+
+def parse_caregivers(html: str) -> dict:
+    """
+    The weekly *caregiver* dashboard -> every caregiver (even with no shifts) and
+    their scheduled shifts.
+    """
     soup = BeautifulSoup(html, "html.parser")
-    for row in soup.find_all("tr", class_="sched_row"):
-        for event in row.find_all("div", attrs={"data-start": True}):
-            if not core.has_shift_class(event.get("class")):
-                return str(event)[:limit]
-    return ""
+    rows = soup.find_all("tr", class_="sched_row")
+    if not rows:
+        raise core.FillsError("No caregiver rows found on the caregiver schedule page.")
+
+    caregivers, scheduled, seen = [], [], set()
+    dates = []
+    for row in rows:
+        cid = row.get("data-caregiver-id")
+        person = row.find("div", class_="person-name")
+        a_tag = person.find("a") if person else None
+        if not cid or not a_tag or cid in seen:
+            continue
+        seen.add(cid)
+        caregivers.append({"id": cid, "name": _clean_name(a_tag.get_text(" ", strip=True))})
+
+        for event in row.find_all("div", class_="_event"):
+            classes = " ".join(event.get("class", [])).upper()
+            if "CANCEL" in classes or event.get("data-event-type", "shift") != "shift":
+                continue
+            start = _stamp(event.get("data-start"))
+            if not start:
+                continue
+            s, e = _minutes(start, _stamp(event.get("data-end")))
+            link = event.find("a", class_="name")
+            client_text, client_id = "", ""
+            if link:
+                span = link.find("span", class_="time")
+                client_text = link.get_text(" ", strip=True)
+                if span:
+                    client_text = client_text.replace(span.get_text(" ", strip=True), "", 1)
+                m = re.search(r"/clients/(\d+)", link.get("href", "") or "")
+                client_id = m.group(1) if m else ""
+            client_text = re.sub(r"\s+", " ", client_text.replace("\xa0", " ")).strip()
+            scheduled.append({
+                "id": f"e{event.get('data-event-id') or len(scheduled)}_{len(scheduled)}",
+                "open": False, "caregiver_id": cid,
+                "client": _client_short(client_text),
+                "client_id": client_id, "city": "", "regions": [],
+                "date": start.strftime("%Y-%m-%d"), "start": s, "end": e,
+            })
+            dates.append(start.date())
+
+    # the week's first day is printed on each day cell: data-start='12/06/2026 12:00'
+    week_start = None
+    cell = soup.find("td", class_="day-data")
+    if cell and cell.get("data-start"):
+        try:
+            d = datetime.strptime(cell["data-start"][:10], "%m/%d/%Y").date()
+            week_start = d
+        except ValueError:
+            pass
+    if week_start is None:
+        if not dates:
+            raise core.FillsError("Couldn't work out which week the caregiver page shows.")
+        week_start = _week_start(dates)
+    caregivers.sort(key=lambda c: c["name"].lower())
+    return {"week_start": week_start.isoformat(), "caregivers": caregivers, "scheduled": scheduled}
 
 
-def parse_weekly(html: str, client_lookup: dict) -> dict:
+def parse_client_weekly(html: str) -> list:
     """
-    Turn the weekly page into:
-      open_shifts : list of dicts (one per open shift)
-      scheduled   : list of dicts (shifts already assigned to a caregiver)
-      caregivers  : sorted list of caregiver names found on the page
-      week_start  : the Sunday of that week (date)
+    The weekly *client* dashboard -> the open shifts, each with its client id and,
+    for clients with several visits that day, which visit it is.
     """
     soup = BeautifulSoup(html, "html.parser")
     rows = soup.find_all("tr", class_="sched_row")
     if not rows:
         raise core.FillsError("No client rows found on the schedule page.")
 
-    events, counter = [], 0
+    events, n = [], 0
     for row in rows:
         person = row.find("div", class_="person-name")
         a_tag = person.find("a") if person else None
@@ -155,79 +228,103 @@ def parse_weekly(html: str, client_lookup: dict) -> dict:
         if "," not in client_text:
             continue
         last, first = (x.strip() for x in client_text.split(",", 1))
-        m = re.search(r"(\d{3,})", a_tag.get("href", "") or "")
-        client_id = m.group(1) if m else ""
-        info = client_lookup.get((last.lower(), first.lower())) if client_lookup else None
-        regions = core.get_regions(info["tags"], ALL_REGIONS) if info else []
+        client_id = row.get("data-client-id") or ""
+        if not client_id:
+            m = re.search(r"/clients/(\d+)", a_tag.get("href", "") or "")
+            client_id = m.group(1) if m else ""
 
         for event in row.find_all("div", attrs={"data-start": True}):
-            try:
-                dt = datetime.strptime(event["data-start"][:19], "%Y-%m-%d %H:%M:%S")
-            except ValueError:
+            start = _stamp(event["data-start"])
+            if not start:
                 continue
-            span = event.find("span", class_="time")
-            time_text = span.get_text(strip=True) if span else ""
-            rng = parse_time_range(time_text)
-            if rng is None:
-                s = dt.hour * 60 + dt.minute
-                end_attr = event.get("data-end")
-                try:
-                    e = datetime.strptime(end_attr[:19], "%Y-%m-%d %H:%M:%S")
-                    rng = (s, e.hour * 60 + e.minute)
-                except (TypeError, ValueError):
-                    rng = (s, None)
-            is_open = core.has_shift_class(event.get("class"))
-            counter += 1
+            end_dt = _stamp(event.get("data-end"))
+            if end_dt is None:
+                span = event.find("span", class_="time")
+                rng = parse_time_range(span.get_text(" ", strip=True)) if span else None
+                s, e = (rng if rng else (start.hour * 60 + start.minute, None))
+            else:
+                s, e = _minutes(start, end_dt)
+            n += 1
             events.append({
-                "id": f"{'o' if is_open else 'e'}{event.get('data-event-id') or counter}_{counter}",
-                "open": is_open,
-                "client": core.short_name(last, first),
-                "client_id": client_id,
-                "city": info["city"] if info else "",
-                "regions": regions or ([UNKNOWN_REGION] if not info else []),
-                "date": dt.strftime("%Y-%m-%d"),
-                "start": rng[0], "end": rng[1],
-                "caregiver": None if is_open else _event_caregiver(event),
+                "id": f"o{event.get('data-event-id') or n}_{n}",
+                "open": core.has_shift_class(event.get("class")),
+                "client": core.short_name(last, first), "client_id": client_id or client_text,
+                "city": "", "regions": [], "date": start.strftime("%Y-%m-%d"), "start": s, "end": e,
             })
 
-    if not events:
-        raise core.FillsError("The schedule page had no shifts on it.")
-
-    # which visit of the day is it (only matters for clients with 2+ per day)
     by_client_day = {}
     for ev in events:
-        by_client_day.setdefault((ev["client_id"] or ev["client"], ev["date"]), []).append(ev)
+        by_client_day.setdefault((ev["client_id"], ev["date"]), []).append(ev)
     for group in by_client_day.values():
         group.sort(key=lambda e: e["start"] if e["start"] is not None else 0)
         for i, ev in enumerate(group, 1):
             ev["visit"] = i if len(group) > 1 else None
             ev["visits_total"] = len(group)
-
-    earliest = min(date.fromisoformat(e["date"]) for e in events)
-    week_start = earliest - timedelta(days=(earliest.weekday() + 1) % 7)
-
-    open_shifts = [e for e in events if e["open"]]
-    scheduled = [e for e in events if not e["open"] and e["caregiver"]]
-    caregivers = sorted({e["caregiver"] for e in scheduled})
-    return {
-        "week_start": week_start.isoformat(),
-        "open_shifts": open_shifts,
-        "scheduled": scheduled,
-        "caregivers": caregivers,
-        "has_unknown_region": any(UNKNOWN_REGION in e["regions"] for e in open_shifts),
-    }
+    return [e for e in events if e["open"]]
 
 
-def load_week(username, password, weeks, client_file=None, progress=None):
-    """Log in, pull the week and the client list, and return (dataset, raw html)."""
+def parse_profile(html: str) -> dict:
+    """A client's profile page -> {"city": "Provo", "tags": "HHA, Medicaid, UC2, Utah County"}."""
+    soup = BeautifulSoup(html, "html.parser")
+    tags_el, city_el = soup.find(id="profile-tags"), soup.find(id="profile-city")
+    tags = re.sub(r"\s+", " ", tags_el.get_text(" ", strip=True)) if tags_el else ""
+    tags = re.sub(r"^\s*Tags:\s*", "", tags)
+    city = re.sub(r"\s+", " ", city_el.get_text(" ", strip=True)).split(",")[0].strip() if city_el else ""
+    return {"city": city, "tags": tags}
+
+
+def fetch_profile(session, client_id: str, waiter) -> dict:
+    cached = _PROFILE_CACHE.get(client_id)
+    if cached and time.time() - cached[0] < PROFILE_CACHE_SECONDS:
+        return cached[1]
+    resp = waiter.send(session, "GET", f"{core.BASE_URL}/clients/{client_id}/")
+    if "login" in resp.url.lower():
+        raise core.FillsError("WellSky logged the app out while it was reading client profiles. Please try again.")
+    profile = parse_profile(resp.text) if resp.status_code == 200 else {"city": "", "tags": ""}
+    _PROFILE_CACHE[client_id] = (time.time(), profile)
+    return profile
+
+
+def load_caregivers(username, password, weeks, progress=None) -> dict:
+    """Select tab: just the caregiver dashboard, so it's quick."""
+    waiter = core.Waiter(progress)
+    _session, html = core.login_and_fetch_weekly(username, password, weeks, waiter, url=CAREGIVERS_URL)
+    waiter.say("Reading caregivers...")
+    return parse_caregivers(html)
+
+
+def load_open_shifts(username, password, weeks, progress=None) -> dict:
+    """Build tab: the client dashboard's open shifts, plus each client's city and area from their profile."""
     waiter = core.Waiter(progress)
     session, html = core.login_and_fetch_weekly(username, password, weeks, waiter)
-    if client_file is not None:
-        lookup = core.build_client_lookup(client_file)
-    else:
-        lookup = core.fetch_client_lookup(session, waiter)
-    waiter.say("Reading the schedule...")
-    return parse_weekly(html, lookup), html
+    waiter.say("Finding open shifts...")
+    opens = parse_client_weekly(html)
+
+    ids = sorted({o["client_id"] for o in opens if o["client_id"].isdigit()})
+    profiles, done = {}, 0
+
+    def one(cid):
+        w = core.Waiter()                  # each worker gets its own, on the same overall clock
+        w.deadline = waiter.deadline
+        return cid, fetch_profile(session, cid, w)
+
+    waiter.say(f"Reading {len(ids)} client profiles...")
+    with ThreadPoolExecutor(max_workers=PROFILE_WORKERS) as pool:
+        for fut in as_completed([pool.submit(one, cid) for cid in ids]):
+            cid, prof = fut.result()
+            profiles[cid] = prof
+            done += 1
+            if done % 10 == 0 and done < len(ids):
+                waiter.say(f"Read {done} of {len(ids)} client profiles...")
+
+    for o in opens:
+        prof = profiles.get(o["client_id"])
+        if prof:
+            o["city"] = prof["city"]
+            o["regions"] = core.get_regions(prof["tags"], ALL_REGIONS)
+        if not o["regions"]:
+            o["regions"] = [UNKNOWN_REGION]
+    return {"open_shifts": opens, "has_unknown_region": any(UNKNOWN_REGION in o["regions"] for o in opens)}
 
 
 # ==========================================
@@ -245,12 +342,14 @@ def demo_dataset(week_start=None) -> dict:
 
     T = lambda h, m=0: h * 60 + m
     n = [0]
+    names = ["Maria Alvarez", "James Okafor", "Priya Raman", "Tyler Brooks", "Hannah Lund", "Daniel Reyes"]
+    cid = {name: str(100 + i) for i, name in enumerate(names)}
 
     def ev(open_, client, city, regions, day, s, e, cg=None, visit=None, total=1):
         n[0] += 1
         return {"id": f"{'o' if open_ else 'e'}{n[0]}", "open": open_, "client": client, "client_id": str(n[0]),
                 "city": city, "regions": regions, "date": d(day), "start": s, "end": e,
-                "caregiver": cg, "visit": visit, "visits_total": total}
+                "caregiver_id": cid.get(cg), "visit": visit, "visits_total": total}
 
     U, S, W = "Utah County", "Salt Lake County", "Weber/Davis/Logan"
     sched = [
@@ -291,10 +390,11 @@ def demo_dataset(week_start=None) -> dict:
     ]
     return {
         "week_start": ws.isoformat(),
-        "open_shifts": opens,
+        "caregivers": [{"id": cid[nm], "name": nm} for nm in names],   # includes caregivers with no shifts
         "scheduled": sched,
-        "caregivers": sorted({e["caregiver"] for e in sched}),
+        "open_shifts": opens,
         "has_unknown_region": False,
+        "demo": True,
     }
 
 
@@ -378,18 +478,20 @@ def _fit_run(run, prev_end, next_start, buffer, result):
 # BUILD -> REVIEW -> SEND DATA
 # ==========================================
 
-def board_data(dataset, picked):
+def board_data(dataset, picked, plan=None):
     """What the Build screen needs, as plain JSON."""
     ws = date.fromisoformat(dataset["week_start"])
     days = [{"date": (ws + timedelta(days=i)).isoformat(), "name": DAY_NAMES[i],
              "label": (ws + timedelta(days=i)).strftime("%b ") + str((ws + timedelta(days=i)).day)} for i in range(7)]
     regions = list(ALL_REGIONS) + ([UNKNOWN_REGION] if dataset.get("has_unknown_region") else [])
+    names = {c["id"]: c["name"] for c in dataset["caregivers"]}
     caregivers = []
-    for name in picked:
-        shifts = [e for e in dataset["scheduled"] if e["caregiver"] == name]
+    for cid in picked:
+        shifts = [e for e in dataset["scheduled"] if e["caregiver_id"] == cid]
         shifts.sort(key=lambda e: (e["date"], e["start"] or 0))
-        caregivers.append({"id": name, "name": name, "shifts": shifts})
-    return {"days": days, "regions": regions, "open_shifts": dataset["open_shifts"], "caregivers": caregivers}
+        caregivers.append({"id": cid, "name": names.get(cid, cid), "shifts": shifts})
+    return {"days": days, "regions": regions, "open_shifts": dataset["open_shifts"],
+            "caregivers": caregivers, "plan": plan or {}}
 
 
 def build_review(dataset, picked, plan):
@@ -401,6 +503,7 @@ def build_review(dataset, picked, plan):
     sched_by_id = {e["id"]: e for e in dataset["scheduled"]}
     ws = date.fromisoformat(dataset["week_start"])
     days = [(ws + timedelta(days=i)) for i in range(7)]
+    names = {c["id"]: c["name"] for c in dataset["caregivers"]}
     out = []
     for name in picked:
         per_day = (plan or {}).get(name, {})
@@ -409,7 +512,7 @@ def build_review(dataset, picked, plan):
             iso = d.isoformat()
             refs = per_day.get(iso)
             if refs is None:       # never touched: default to scheduled shifts in time order
-                base = sorted((e for e in dataset["scheduled"] if e["caregiver"] == name and e["date"] == iso),
+                base = sorted((e for e in dataset["scheduled"] if e["caregiver_id"] == name and e["date"] == iso),
                               key=lambda e: e["start"] or 0)
                 refs = [e["id"] for e in base]
             fit_in = []
@@ -430,7 +533,7 @@ def build_review(dataset, picked, plan):
                     "priority": False,
                 })
             day_cols.append({"date": iso, "items": items})
-        out.append({"id": name, "name": name, "days": day_cols})
+        out.append({"id": name, "name": names.get(name, name), "days": day_cols})
     return {
         "week_start": dataset["week_start"],
         "days": [{"date": d.isoformat(), "name": DAY_NAMES[i], "label": d.strftime("%b ") + str(d.day)}
