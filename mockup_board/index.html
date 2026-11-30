@@ -60,6 +60,19 @@ input[type=checkbox]{accent-color:var(--teal);width:16px;height:16px}
 .ins-before{box-shadow:0 -3px 0 0 var(--amber)}
 .ins-end{box-shadow:inset 0 -3px 0 0 var(--amber)}
 .hint{color:var(--muted);font-size:.84rem}
+.board{display:flex;flex-direction:column;height:100vh;gap:10px}
+.board .top{flex:1;min-height:0;overflow:auto}
+.board .bot{flex:none;max-height:54%;overflow:auto;margin-bottom:2px}
+.board .panel{margin-bottom:0}
+.ph.sticky{position:sticky;top:0;z-index:6;background:var(--card)}
+.acts{display:flex;gap:8px;align-items:center}
+.btn{font:inherit;font-weight:600;letter-spacing:.04em;padding:7px 18px;border-radius:3px;border:1px solid var(--teal);background:#fff;color:var(--teal)}
+.btn:hover{background:var(--teal-tint)}
+.btn.main{background:var(--teal);color:#fff}
+.btn.main:hover{background:var(--teal-dark)}
+.ed .lbl{font-size:.72rem;font-weight:600;opacity:.85;margin-top:2px}
+.ed select{font:inherit;padding:3px 4px;width:100%;border:1px solid var(--line);border-radius:3px;color:var(--ink);background:#fff}
+.ed .dur{font-size:.74rem;opacity:.85}
 /* review */
 .dot{position:absolute;top:-5px;left:-5px;width:13px;height:13px;border-radius:50%;background:#E5202B;border:2px solid #fff;box-shadow:0 0 0 1px #E5202B}
 .timebtn{display:block;width:100%;text-align:left;border:1px dashed currentColor;background:rgba(255,255,255,.0);color:inherit;border-radius:3px;padding:2px 5px;font-weight:700;font-variant-numeric:tabular-nums;font-size:.84rem}
@@ -67,7 +80,6 @@ input[type=checkbox]{accent-color:var(--teal);width:16px;height:16px}
 .stile:not(.add):not(.pri) .timebtn:hover{background:rgba(0,0,0,.06)}
 .was{font-size:.72rem;opacity:.8;text-decoration:line-through;margin-bottom:1px;display:block}
 .ed{display:flex;flex-direction:column;gap:4px;margin:2px 0 3px}
-.ed input[type=time]{font:inherit;padding:2px 4px;width:100%;border:1px solid var(--line);border-radius:3px;color:var(--ink)}
 .ed .row{display:flex;gap:4px}
 .ed button{flex:1;border:1px solid var(--teal);background:#fff;color:var(--teal);border-radius:3px;padding:2px 4px;font-weight:600;font-size:.8rem}
 .ed button.pri{background:var(--teal);color:#fff}
@@ -85,7 +97,15 @@ input[type=checkbox]{accent-color:var(--teal);width:16px;height:16px}
 /* ---------- Streamlit component plumbing (no build step needed) ---------- */
 function send(type, data){ window.parent.postMessage(Object.assign({isStreamlitMessage:true, type:type}, data||{}), '*'); }
 function emit(value){ send('streamlit:setComponentValue', {value:value, dataType:'json'}); }
-function setHeight(){ send('streamlit:setFrameHeight', {height: Math.ceil(document.documentElement.scrollHeight) + 8}); }
+function frameHeight(){
+  if(S && S.mode==='build'){
+    var ph=900; try{ ph=window.parent.innerHeight||900; }catch(e){}
+    return Math.max(560, ph-215);          // whole board fits on screen; only the open shifts scroll
+  }
+  var r=document.getElementById('root'); return Math.ceil(r.offsetHeight)+12;
+}
+function setHeight(){ send('streamlit:setFrameHeight', {height: frameHeight()}); }
+try{ window.parent.addEventListener('resize', setHeight); }catch(e){}
 
 var S = null;           // all state for the current session
 var root = document.getElementById('root');
@@ -129,7 +149,19 @@ function init(a){
         if(S.plan[cg.id][s.date]) S.plan[cg.id][s.date].push(s.id);
       });
     });
-    emit({plan:S.plan});
+    // restore an earlier arrangement (coming back from Review)
+    Object.keys(d.plan||{}).forEach(function(cid){
+      if(!S.plan[cid]) return;
+      Object.keys(d.plan[cid]).forEach(function(date){
+        if(!S.plan[cid][date]) return;
+        var known=function(r){ return !!S.openById[r] || !!S.schedById[r]; };
+        var refs=d.plan[cid][date].filter(known);
+        // keep any scheduled shift that the saved plan doesn't mention
+        S.plan[cid][date].forEach(function(r){ if(refs.indexOf(r)<0 && !S.openById[r]) refs.push(r); });
+        S.plan[cid][date]=refs;
+      });
+    });
+    emit({plan:S.plan, action:null});
   } else {
     S.review=S.data;          // mutated in place by edits
     S.editing=null; S.err='';
@@ -180,17 +212,17 @@ function buildHtml(){
       refs.map(function(r){ return stileHtml(r, day.date); }).join('')+'</div>';
   }).join('');
 
-  return '<div class="panel"><div class="ph"><h2>Open shifts</h2><div class="filters">'+filt+'</div></div>'+
+  return '<div class="board"><div class="top"><div id="flash" class="hint" style="display:none;margin:0 0 8px;color:#B3261E;font-weight:600"></div><div class="panel"><div class="ph sticky"><h2>Open shifts</h2><div class="filters">'+filt+'</div></div>'+
     '<div class="grid">'+cols+'</div>'+
     '<div class="optbar"><label class="switch"><input type="checkbox" id="multi" '+(S.multi?'checked':'')+'> Add Shifts to Multiple Schedules</label>'+
     '<span class="key"><span class="sw" style="background:var(--teal-tint);border-color:var(--teal)"></span>Open</span>'+
     '<span class="key"><span class="sw" style="background:var(--amber-tint);border-color:var(--amber)"></span>Already on a mock schedule (number = how many)</span>'+
-    '<span class="hint" style="margin-left:auto">'+shown+' shown · click a shift to add it, or drag it onto a day below</span></div></div>'+
-    '<div class="panel"><div class="ph"><div class="cgbar">'+
+    '<span class="hint" style="margin-left:auto">'+shown+' shown · click a shift to add it, or drag it onto a day below</span></div></div></div>'+
+    '<div class="bot"><div class="panel"><div class="ph sticky"><div class="cgbar">'+
     '<button class="nav" data-step="-1" '+(S.cur===0?'disabled':'')+' aria-label="Previous caregiver">‹</button>'+
     '<div class="name">'+esc(cg.name)+'</div>'+
     '<button class="nav" data-step="1" '+(S.cur===d.caregivers.length-1?'disabled':'')+' aria-label="Next caregiver">›</button></div>'+
-    '<div class="pills">'+pills+'</div></div><div class="grid" id="sched">'+bottom+'</div></div>';
+    '<div class="pills">'+pills+'</div><div class="acts"><button class="btn" data-act="back">Back</button><button class="btn main" data-act="ready">READY</button></div></div><div class="grid" id="sched">'+bottom+'</div></div></div></div>';
 }
 function stileHtml(ref, date){
   var o=S.openById[ref];
@@ -246,7 +278,8 @@ function reviewHtml(){
       var editing=S.editing===it.ref;
       var time;
       if(editing){
-        time='<div class="ed"><input type="time" id="ed-s" value="'+hhmm(it.start!=null?it.start:it.orig_start)+'"><input type="time" id="ed-e" value="'+hhmm(it.end!=null?it.end:it.orig_end)+'">'+
+        time='<div class="ed"><div class="lbl">Start</div>'+timeSelect('ed-s',S.ed.s)+'<div class="lbl">End</div>'+timeSelect('ed-e',S.ed.e)+
+          '<div class="dur">'+durTxt(S.ed.e-S.ed.s)+'</div>'+
           '<div class="row"><button class="pri" data-save="'+esc(it.ref)+'">Save</button><button data-cancel="1">Cancel</button></div>'+
           (S.err?'<div class="err">'+esc(S.err)+'</div>':'')+'</div>';
       } else {
@@ -265,20 +298,36 @@ function reviewHtml(){
     '<button class="nav" data-step="-1" '+(S.cur===0?'disabled':'')+' aria-label="Previous caregiver">‹</button>'+
     '<div class="name">'+esc(cg.name)+'</div>'+
     '<button class="nav" data-step="1" '+(S.cur===r.caregivers.length-1?'disabled':'')+' aria-label="Next caregiver">›</button></div>'+
-    '<div class="pills">'+pills+'</div></div><div class="grid">'+cols+'</div>'+
+    '<div class="pills">'+pills+'</div><div class="acts"><button class="btn" data-act="back">Back</button><button class="btn main" data-act="ready">READY</button></div></div><div class="grid">'+cols+'</div>'+
     '<div class="legend"><span class="key"><span class="sw" style="background:var(--gray);border-color:var(--line)"></span>Scheduled</span>'+
     '<span class="key"><span class="sw" style="background:var(--teal);border-color:var(--teal)"></span>Added</span>'+
     '<span class="key"><span class="sw" style="background:var(--red);border-color:var(--red)"></span>High Priority</span>'+
     '<span class="key"><span class="dot" style="position:static;display:inline-block"></span>&nbsp;No time yet</span>'+
     '<span class="hint" style="margin-left:auto">Click any time to change it.</span></div></div>';
 }
+function timeSelect(id, value){
+  var opts=[], seen={}, m;
+  for(m=240; m<=1425; m+=15){ opts.push(m); seen[m]=1; }       // 4:00 AM to 11:45 PM
+  if(value!=null && !seen[value]){ opts.push(value); opts.sort(function(a,b){return a-b;}); }
+  return '<select id="'+id+'" data-ed="'+id+'">'+opts.map(function(o){
+    return '<option value="'+o+'"'+(o===value?' selected':'')+'>'+h12(o)+'</option>'; }).join('')+'</select>';
+}
+function durTxt(m){
+  if(!(m>0)) return 'End must be after start';
+  var h=Math.floor(m/60), mm=m%60; return (h?h+' hr'+(h>1?'s':''):'')+(h&&mm?' ':'')+(mm?mm+' min':'')+' long';
+}
+function openEditor(it){
+  var s=it.start!=null?it.start:it.orig_start, e=it.end!=null?it.end:it.orig_end;
+  if(s==null||e==null||e<=s){ s=540; e=780; }
+  S.editing=it.ref; S.err=''; S.ed={s:s,e:e,dur:e-s};
+}
 function findItem(ref){
   var cg=S.review.caregivers[S.cur], found=null;
   cg.days.forEach(function(d){ d.items.forEach(function(it){ if(it.ref===ref) found=it; }); });
   return found;
 }
-function emitReview(){
-  emit({caregivers:S.review.caregivers.map(function(c){
+function emitReview(action){
+  emit({action:action||null, caregivers:S.review.caregivers.map(function(c){
     return {id:c.id, days:c.days.map(function(d){
       return {date:d.date, items:d.items.map(function(it){return {ref:it.ref,start:it.start,end:it.end,priority:!!it.priority};})};
     })};
@@ -288,27 +337,32 @@ function emitReview(){
 /* ======================= common ======================= */
 function render(){
   if(!S) return;
-  var scroll=window.scrollY;
-  root.innerHTML=(S.mode==='build'?'<div id="flash" class="hint" style="display:none;margin:0 0 8px;color:#B3261E;font-weight:600"></div>'+buildHtml():reviewHtml());
+  var scroll=window.scrollY, tops={};
+  ['top','bot'].forEach(function(c){ var el=root.querySelector('.'+c); if(el) tops[c]=el.scrollTop; });
+  root.innerHTML=(S.mode==='build'?buildHtml():reviewHtml());
   window.scrollTo(0,scroll);
+  Object.keys(tops).forEach(function(c){ var el=root.querySelector('.'+c); if(el) el.scrollTop=tops[c]; });
   setHeight();
 }
 
 root.addEventListener('click', function(e){
   var t=e.target, el;
+  if((el=t.closest('[data-act]'))){
+    if(S.mode==='build') emit({plan:S.plan, action:el.dataset.act}); else emitReview(el.dataset.act);
+    return;
+  }
   if((el=t.closest('[data-step]'))){ S.cur+=parseInt(el.dataset.step,10); S.editing=null; S.err=''; render(); return; }
   if((el=t.closest('.pill'))){ S.cur=parseInt(el.dataset.cg,10); S.editing=null; S.err=''; render(); return; }
   if(S.mode==='build'){
-    if((el=t.closest('[data-rm]'))){ removeRef(S.data.caregivers[S.cur].id, el.dataset.rm); emit({plan:S.plan}); render(); return; }
+    if((el=t.closest('[data-rm]'))){ removeRef(S.data.caregivers[S.cur].id, el.dataset.rm); emit({plan:S.plan, action:null}); render(); return; }
     if((el=t.closest('[data-top]')) && !S.justDragged){
-      var o=S.openById[el.dataset.top]; addToCurrent(o.id, o.date); emit({plan:S.plan}); render(); return;
+      var o=S.openById[el.dataset.top]; addToCurrent(o.id, o.date); emit({plan:S.plan, action:null}); render(); return;
     }
   } else {
-    if((el=t.closest('[data-edit]'))){ S.editing=el.dataset.edit; S.err=''; render(); return; }
+    if((el=t.closest('[data-edit]'))){ openEditor(findItem(el.dataset.edit)); render(); return; }
     if(t.closest('[data-cancel]')){ S.editing=null; S.err=''; render(); return; }
     if((el=t.closest('[data-save]'))){
-      var s=fromHhmm(document.getElementById('ed-s').value), en=fromHhmm(document.getElementById('ed-e').value);
-      if(s==null||en==null){ S.err='Enter both times.'; render(); return; }
+      var s=S.ed.s, en=S.ed.e;
       if(en<=s){ S.err='End must be after start.'; render(); return; }
       var it=findItem(el.dataset.save); it.start=s; it.end=en; S.editing=null; S.err='';
       emitReview(); render(); return;
@@ -320,6 +374,11 @@ root.addEventListener('change', function(e){
   if(S.mode==='build'){
     if(t.dataset.region!==undefined){ S.regionsOn[t.dataset.region]=t.checked; render(); }
     else if(t.id==='multi'){ S.multi=t.checked; render(); }
+  } else if(t.dataset.ed){
+    var v=parseInt(t.value,10);
+    if(t.dataset.ed==='ed-s'){ S.ed.s=v; S.ed.e=v+S.ed.dur; }         // moving the start keeps the shift the same length
+    else { S.ed.e=v; if(v>S.ed.s) S.ed.dur=v-S.ed.s; }                // changing the end changes the length
+    S.err=''; render();
   } else if(t.dataset.prio){
     findItem(t.dataset.prio).priority=t.checked; emitReview(); render();
   }
@@ -364,7 +423,7 @@ root.addEventListener('drop', function(e){
     if(i>=0) src.splice(i,1);
     S.plan[cg][date].splice(Math.min(idx,S.plan[cg][date].length),0,drag.ref);
   }
-  drag=null; clearMarks(); emit({plan:S.plan}); render();
+  drag=null; clearMarks(); emit({plan:S.plan, action:null}); render();
 });
 root.addEventListener('dragend', function(){ drag=null; clearMarks(); root.querySelectorAll('.dragging').forEach(function(n){n.classList.remove('dragging');}); setTimeout(function(){S.justDragged=false;},0); });
 </script>
