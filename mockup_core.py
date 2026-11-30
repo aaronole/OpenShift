@@ -99,11 +99,6 @@ def from_hhmm(text):
 # ==========================================
 
 CAREGIVERS_URL = core.BASE_URL + "/dashboard/live/weekly/caregivers/"
-PROFILE_CACHE_SECONDS = 12 * 60 * 60     # client city/tags rarely change, so reuse them for half a day
-PROFILE_WORKERS = 6                      # client profiles fetched at the same time
-_PROFILE_CACHE = {}                      # client id -> (fetched at, {"city", "tags"})
-
-
 def _clean_name(text: str) -> str:
     """'Anderson, Collette' -> 'Collette Anderson'."""
     text = re.sub(r"\s+", " ", (text or "").replace("\xa0", " ")).strip(" ,-")
@@ -263,28 +258,6 @@ def parse_client_weekly(html: str) -> list:
     return [e for e in events if e["open"]]
 
 
-def parse_profile(html: str) -> dict:
-    """A client's profile page -> {"city": "Provo", "tags": "HHA, Medicaid, UC2, Utah County"}."""
-    soup = BeautifulSoup(html, "html.parser")
-    tags_el, city_el = soup.find(id="profile-tags"), soup.find(id="profile-city")
-    tags = re.sub(r"\s+", " ", tags_el.get_text(" ", strip=True)) if tags_el else ""
-    tags = re.sub(r"^\s*Tags:\s*", "", tags)
-    city = re.sub(r"\s+", " ", city_el.get_text(" ", strip=True)).split(",")[0].strip() if city_el else ""
-    return {"city": city, "tags": tags}
-
-
-def fetch_profile(session, client_id: str, waiter) -> dict:
-    cached = _PROFILE_CACHE.get(client_id)
-    if cached and time.time() - cached[0] < PROFILE_CACHE_SECONDS:
-        return cached[1]
-    resp = waiter.send(session, "GET", f"{core.BASE_URL}/clients/{client_id}/")
-    if "login" in resp.url.lower():
-        raise core.FillsError("WellSky logged the app out while it was reading client profiles. Please try again.")
-    profile = parse_profile(resp.text) if resp.status_code == 200 else {"city": "", "tags": ""}
-    _PROFILE_CACHE[client_id] = (time.time(), profile)
-    return profile
-
-
 def load_caregivers(username, password, weeks, progress=None) -> dict:
     """Select tab: just the caregiver dashboard, so it's quick."""
     waiter = core.Waiter(progress)
@@ -300,23 +273,7 @@ def load_open_shifts(username, password, weeks, progress=None) -> dict:
     waiter.say("Finding open shifts...")
     opens = parse_client_weekly(html)
 
-    ids = sorted({o["client_id"] for o in opens if o["client_id"].isdigit()})
-    profiles, done = {}, 0
-
-    def one(cid):
-        w = core.Waiter()                  # each worker gets its own, on the same overall clock
-        w.deadline = waiter.deadline
-        return cid, fetch_profile(session, cid, w)
-
-    waiter.say(f"Reading {len(ids)} client profiles...")
-    with ThreadPoolExecutor(max_workers=PROFILE_WORKERS) as pool:
-        for fut in as_completed([pool.submit(one, cid) for cid in ids]):
-            cid, prof = fut.result()
-            profiles[cid] = prof
-            done += 1
-            if done % 10 == 0 and done < len(ids):
-                waiter.say(f"Read {done} of {len(ids)} client profiles...")
-
+    profiles = core.fetch_profiles(session, [o["client_id"] for o in opens if o["client_id"].isdigit()], waiter)
     for o in opens:
         prof = profiles.get(o["client_id"])
         if prof:
@@ -483,7 +440,8 @@ def board_data(dataset, picked, plan=None):
     ws = date.fromisoformat(dataset["week_start"])
     days = [{"date": (ws + timedelta(days=i)).isoformat(), "name": DAY_NAMES[i],
              "label": (ws + timedelta(days=i)).strftime("%b ") + str((ws + timedelta(days=i)).day)} for i in range(7)]
-    regions = list(ALL_REGIONS) + ([UNKNOWN_REGION] if dataset.get("has_unknown_region") else [])
+    regions = list(ALL_REGIONS)
+    missing_area = sorted({o["client"] for o in dataset["open_shifts"] if UNKNOWN_REGION in o["regions"]})
     names = {c["id"]: c["name"] for c in dataset["caregivers"]}
     caregivers = []
     for cid in picked:
@@ -491,7 +449,7 @@ def board_data(dataset, picked, plan=None):
         shifts.sort(key=lambda e: (e["date"], e["start"] or 0))
         caregivers.append({"id": cid, "name": names.get(cid, cid), "shifts": shifts})
     return {"days": days, "regions": regions, "open_shifts": dataset["open_shifts"],
-            "caregivers": caregivers, "plan": plan or {}}
+            "caregivers": caregivers, "plan": plan or {}, "missing_area": missing_area}
 
 
 def build_review(dataset, picked, plan):
@@ -542,6 +500,13 @@ def build_review(dataset, picked, plan):
     }
 
 
+def week_range(week_start_iso):
+    """'DEC 6 – DEC 12'"""
+    ws = date.fromisoformat(week_start_iso)
+    we = ws + timedelta(days=6)
+    return f"{ws.strftime('%b').upper()} {ws.day} – {we.strftime('%b').upper()} {we.day}"
+
+
 def week_title(week_start_iso):
     ws = date.fromisoformat(week_start_iso)
     we = ws + timedelta(days=6)
@@ -558,6 +523,38 @@ def item_status(item):
 def changed_time(item):
     return (not item["added"] and item["start"] is not None
             and (item["start"] != item["orig_start"] or item["end"] != item["orig_end"]))
+
+
+def shift_hours(start, end):
+    """Paid hours for one shift: its length, but never less than 1 hour."""
+    if start is None or end is None or end <= start:
+        return 0.0
+    return max((end - start) / 60, 1.0)
+
+
+def caregiver_hours(cg):
+    """(total, original, additional, shifts missing a time). Original = scheduled shifts at their original times."""
+    original = current = 0.0
+    missing = 0
+    for day in cg["days"]:
+        for it in day["items"]:
+            if it["added"]:
+                if it["start"] is None:
+                    missing += 1
+                current += shift_hours(it["start"], it["end"])
+            else:
+                original += shift_hours(it["orig_start"], it["orig_end"])
+                current += shift_hours(it["start"], it["end"])
+    return current, original, current - original, missing
+
+
+def fmt_hours(h):
+    return f"{h:.2f}".rstrip("0").rstrip(".")
+
+
+def hours_text(cg):
+    total, original, additional, _ = caregiver_hours(cg)
+    return f"Total: {fmt_hours(total)} hrs (Original {fmt_hours(original)} + Additional {fmt_hours(additional)})"
 
 
 def visit_text(item):
@@ -618,6 +615,9 @@ def _draw_page(c, pw, ph, review, cg):
     c.setFillColorRGB(*TEAL)
     c.setFont("Helvetica-Bold", 10)
     c.drawRightString(pw - margin, top - 20, "STONEBRIDGE HOME CARE SOLUTIONS")
+    c.setFillColorRGB(*GRAY_TEXT)
+    c.setFont("Helvetica-Bold", 11)
+    c.drawRightString(pw - margin, top - 38, hours_text(cg))
     c.setStrokeColorRGB(*TEAL)
     c.setLineWidth(1.5)
     c.line(margin, top - 48, pw - margin, top - 48)
@@ -693,6 +693,9 @@ def _draw_page(c, pw, ph, review, cg):
         c.setFont("Helvetica", 9)
         c.drawString(lx + 19, ly + 1.5, label)
         lx += 19 + c.stringWidth(label, "Helvetica", 9) + 22
+    c.setFillColorRGB(*MUTED)
+    c.setFont("Helvetica-Oblique", 8)
+    c.drawRightString(pw - margin, ly + 1.5, "Hours count a 1-hour minimum for each shift.")
 
 
 def _sort_key(item):
@@ -739,6 +742,8 @@ def schedule_html(review, cg) -> str:
         '<div style="display:flex;justify-content:space-between;align-items:flex-end;border-bottom:2px solid #1D5066;padding-bottom:8px;margin-bottom:12px">'
         f'<div><div style="font-size:1.5rem;font-weight:700;color:#1D5066">{escape(cg["name"])}</div>'
         f'<div style="color:#6B6B6B">{escape(week_title(review["week_start"]))}</div></div>'
-        '<div style="font-weight:700;color:#1D5066;letter-spacing:.06em;font-size:.8rem">STONEBRIDGE HOME CARE SOLUTIONS</div></div>'
+        '<div style="text-align:right"><div style="font-weight:700;color:#1D5066;letter-spacing:.06em;font-size:.8rem">STONEBRIDGE HOME CARE SOLUTIONS</div>'
+        f'<div style="font-weight:700;margin-top:4px">{escape(hours_text(cg))}</div></div></div>'
         f'<div style="display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px">{"".join(cols)}</div>'
-        f'<div style="margin-top:12px;font-size:.88rem;color:#26323A">{legend}</div></div>')
+        f'<div style="margin-top:12px;font-size:.88rem;color:#26323A;display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px">'
+        f'<div>{legend}</div><div style="color:#6B6B6B;font-style:italic;font-size:.82rem">Hours count a 1-hour minimum for each shift.</div></div></div>')
