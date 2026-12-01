@@ -252,13 +252,6 @@ def select_step(next_clicked):
             go("build")
             st.rerun()
 
-    with st.expander("Sample data"):
-        st.caption("Try the whole app with made-up caregivers and shifts, without using WellSky.")
-        if st.button("Use sample data"):
-            ss["dataset"] = mc.demo_dataset()
-            ss.pop("picked_ms", None)
-            st.rerun()
-
 
 # ==========================================
 # 2 · BUILD
