@@ -145,27 +145,81 @@ def _week_start(dates):
     return earliest - timedelta(days=(earliest.weekday() + 1) % 7)
 
 
-def parse_caregivers(html: str) -> dict:
-    """
-    The weekly *caregiver* dashboard -> every caregiver (even with no shifts) and
-    their scheduled shifts.
-    """
-    soup = BeautifulSoup(html, "html.parser")
-    rows = soup.find_all("tr", class_="sched_row")
-    if not rows:
-        raise core.FillsError("No caregiver rows found on the caregiver schedule page.")
+_ROW_START = re.compile(r"<tr\b[^>]*\bclass\s*=\s*[\"'][^\"']*\bsched_row\b[^\"']*[\"'][^>]*>", re.I)
+_ROW_ID = re.compile(r"data-caregiver-id\s*=\s*[\"'](\d+)[\"']", re.I)
+_ROW_NAME = re.compile(r"person-name[^>]*>\s*<a\b[^>]*>(.*?)</a>", re.I | re.S)
 
-    caregivers, scheduled, seen = [], [], set()
-    dates = []
-    for row in rows:
+
+def _row_slices(html: str) -> list:
+    """The raw HTML of each schedule row (start of one row up to the start of the next)."""
+    starts = [m.start() for m in _ROW_START.finditer(html)]
+    return [html[st:(starts[i + 1] if i + 1 < len(starts) else len(html))] for i, st in enumerate(starts)]
+
+
+def _week_start_from_html(html: str):
+    m = re.search(r"day-data[^>]*data-start\s*=\s*[\"'](\d\d/\d\d/\d{4})", html)
+    if not m:
+        m = re.search(r"data-start\s*=\s*[\"'](\d\d/\d\d/\d{4})", html)
+    if m:
+        try:
+            return datetime.strptime(m.group(1), "%m/%d/%Y").date()
+        except ValueError:
+            pass
+    return None
+
+
+def _names_by_beautifulsoup(html: str) -> list:
+    soup = BeautifulSoup(html, "html.parser")
+    out, seen = [], set()
+    for row in soup.find_all("tr", class_="sched_row"):
         cid = row.get("data-caregiver-id")
         person = row.find("div", class_="person-name")
         a_tag = person.find("a") if person else None
-        if not cid or not a_tag or cid in seen:
+        if cid and a_tag and cid not in seen:
+            seen.add(cid)
+            out.append({"id": cid, "name": _clean_name(a_tag.get_text(" ", strip=True))})
+    return out
+
+
+def parse_caregiver_list(html: str) -> dict:
+    """
+    Select tab: only each caregiver's name and ID (plus the week), as quickly as possible.
+    Schedules are read later, for just the caregivers who get picked.
+    """
+    out, seen = [], set()
+    for chunk in _row_slices(html):
+        mid, mname = _ROW_ID.search(chunk), _ROW_NAME.search(chunk)
+        if not (mid and mname):
+            continue
+        cid = mid.group(1)
+        if cid in seen:
             continue
         seen.add(cid)
-        caregivers.append({"id": cid, "name": _clean_name(a_tag.get_text(" ", strip=True))})
+        text = re.sub(r"<[^>]+>", " ", mname.group(1))
+        text = BeautifulSoup(text, "html.parser").get_text(" ", strip=True)       # decodes &amp; etc.
+        out.append({"id": cid, "name": _clean_name(text)})
+    if not out or len(out) < len(_row_slices(html)) * 0.9:                        # regex missed some: use the careful parser
+        out = _names_by_beautifulsoup(html)
+    if not out:
+        raise core.FillsError("No caregiver rows found on the caregiver schedule page.")
+    out.sort(key=lambda c: c["name"].lower())
+    week_start = _week_start_from_html(html)
+    return {"week_start": week_start.isoformat() if week_start else None, "caregivers": out}
 
+
+def parse_caregiver_schedules(html: str, ids) -> list:
+    """Scheduled shifts for just the given caregiver IDs."""
+    wanted = {str(i) for i in ids}
+    scheduled = []
+    for chunk in _row_slices(html):
+        mid = _ROW_ID.search(chunk)
+        if not mid or mid.group(1) not in wanted:
+            continue
+        cid = mid.group(1)
+        wanted.discard(cid)
+        row = BeautifulSoup(chunk, "html.parser").find("tr", class_="sched_row")
+        if row is None:
+            continue
         for event in row.find_all("div", class_="_event"):
             classes = " ".join(event.get("class", [])).upper()
             if "CANCEL" in classes or event.get("data-event-type", "shift") != "shift":
@@ -191,23 +245,19 @@ def parse_caregivers(html: str) -> dict:
                 "client_id": client_id, "city": "", "regions": [],
                 "date": start.strftime("%Y-%m-%d"), "start": s, "end": e,
             })
-            dates.append(start.date())
+    return scheduled
 
-    # the week's first day is printed on each day cell: data-start='12/06/2026 12:00'
-    week_start = None
-    cell = soup.find("td", class_="day-data")
-    if cell and cell.get("data-start"):
-        try:
-            d = datetime.strptime(cell["data-start"][:10], "%m/%d/%Y").date()
-            week_start = d
-        except ValueError:
-            pass
-    if week_start is None:
+
+def parse_caregivers(html: str) -> dict:
+    """Everything at once (names plus every caregiver's schedule)."""
+    data = parse_caregiver_list(html)
+    data["scheduled"] = parse_caregiver_schedules(html, [c["id"] for c in data["caregivers"]])
+    if not data["week_start"]:
+        dates = [date.fromisoformat(e["date"]) for e in data["scheduled"]]
         if not dates:
             raise core.FillsError("Couldn't work out which week the caregiver page shows.")
-        week_start = _week_start(dates)
-    caregivers.sort(key=lambda c: c["name"].lower())
-    return {"week_start": week_start.isoformat(), "caregivers": caregivers, "scheduled": scheduled}
+        data["week_start"] = _week_start(dates).isoformat()
+    return data
 
 
 def parse_client_weekly(html: str) -> list:
@@ -270,7 +320,21 @@ def load_caregivers(username, password, weeks, progress=None) -> dict:
     waiter = core.Waiter(progress)
     _session, html = core.login_and_fetch_weekly(username, password, weeks, waiter, url=CAREGIVERS_URL)
     waiter.say("Reading caregivers...")
-    return parse_caregivers(html)
+    data = parse_caregiver_list(html)
+    if not data["week_start"]:                        # rare: no day cells; fall back to the full parse
+        data = parse_caregivers(html)
+    data["html"] = html                               # kept so picked caregivers' schedules can be read later
+    return data
+
+
+def load_schedules_for(dataset, picked) -> None:
+    """Read the picked caregivers' scheduled shifts from the saved page (only the ones not read yet)."""
+    done = dataset.setdefault("schedules_read", [])
+    todo = [c for c in picked if c not in done]
+    if todo and dataset.get("html"):
+        dataset.setdefault("scheduled", []).extend(parse_caregiver_schedules(dataset["html"], todo))
+        done.extend(todo)
+    dataset.setdefault("scheduled", [])
 
 
 def load_open_shifts(username, password, weeks, progress=None) -> dict:
