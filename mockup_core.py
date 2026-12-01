@@ -145,9 +145,10 @@ def _week_start(dates):
     return earliest - timedelta(days=(earliest.weekday() + 1) % 7)
 
 
-_ROW_START = re.compile(r"<tr\b[^>]*\bclass\s*=\s*[\"'][^\"']*\bsched_row\b[^\"']*[\"'][^>]*>", re.I)
+_ROW_START = re.compile(r"<tr\b[^>]*?\bclass\s*=\s*[\"'][^\"']*\bsched_row\b", re.I)
 _ROW_ID = re.compile(r"data-caregiver-id\s*=\s*[\"'](\d+)[\"']", re.I)
-_ROW_NAME = re.compile(r"person-name[^>]*>\s*<a\b[^>]*>(.*?)</a>", re.I | re.S)
+_TAG_BODY = r"""(?:[^>"']|"[^"]*"|'[^']*')*"""        # tag attributes, allowing a ">" inside quoted values
+_ROW_NAME = re.compile(r"person-name" + _TAG_BODY + r">\s*<a\b" + _TAG_BODY + r">(.*?)</a>", re.I | re.S)
 
 
 def _row_slices(html: str) -> list:
@@ -198,7 +199,7 @@ def parse_caregiver_list(html: str) -> dict:
         text = re.sub(r"<[^>]+>", " ", mname.group(1))
         text = BeautifulSoup(text, "html.parser").get_text(" ", strip=True)       # decodes &amp; etc.
         out.append({"id": cid, "name": _clean_name(text)})
-    if not out or len(out) < len(_row_slices(html)) * 0.9:                        # regex missed some: use the careful parser
+    if not out or len(out) < len(_row_slices(html)) * 0.9 or any(re.search(r'[<>"=]', c['name']) for c in out):                        # regex missed some: use the careful parser
         out = _names_by_beautifulsoup(html)
     if not out:
         raise core.FillsError("No caregiver rows found on the caregiver schedule page.")
