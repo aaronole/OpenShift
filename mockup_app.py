@@ -167,7 +167,7 @@ def go(step):
 
 
 def reset_all():
-    for k in ("dataset", "picked_ms", "plan", "review", "weeks", "load_error"):
+    for k in ("dataset", "picked_ms", "plan", "review", "weeks", "load_error", "os_job"):
         ss.pop(k, None)
     go("select")
 
@@ -211,7 +211,61 @@ def load_caregivers_now():
         return False
 
 
+def ensure_open_shifts_job():
+    """Start fetching open shifts right away (in the background) if we haven't."""
+    if ss.get("os_job") is None:
+        ss["os_job"] = mc.OpenShiftsJob(WELLSKY_USERNAME, WELLSKY_PASSWORD, NEXT_WEEK)
+    return ss["os_job"]
+
+
+def open_shifts_caption():
+    job = ss.get("os_job")
+    if job is None:
+        return
+    if job.status == "done":
+        st.caption("Open shifts are ready.")
+    elif job.status == "error":
+        st.caption("Open shifts couldn't be loaded yet; READY will try again.")
+    else:
+        st.caption(f"Loading open shifts in the background: {job.last_message()}")
+
+
+_live_caption = open_shifts_caption
+if hasattr(st, "fragment"):
+    try:
+        _live_caption = st.fragment(run_every=2)(open_shifts_caption)
+    except TypeError:
+        _live_caption = open_shifts_caption
+
+
+def finish_open_shifts(dataset):
+    """Use the background job's result, waiting for it (with status) if it isn't done. True when ready."""
+    import time
+    job = ensure_open_shifts_job()
+    status = None
+    if not job.finished:
+        status = st.status("Finishing loading open shifts and client details...", expanded=True)
+        shown = None
+        while not job.finished:
+            msg = job.last_message()
+            if msg != shown:
+                status.write(msg)
+                shown = msg
+            time.sleep(1)
+    if job.status == "done":
+        dataset.update(job.result)
+        if status:
+            status.update(label="Open shifts loaded", state="complete", expanded=False)
+        return True
+    ss.pop("os_job", None)                     # so the next READY starts a fresh attempt
+    if status:
+        status.update(label="Couldn't finish", state="error", expanded=False)
+    show_error(job.error, "loading the open shifts")
+    return False
+
+
 def select_step(next_clicked):
+    ensure_open_shifts_job()          # starts at once, alongside the caregiver load
     if "dataset" not in ss:
         if ss.get("load_error"):
             st.error(ss["load_error"])
@@ -233,19 +287,12 @@ def select_step(next_clicked):
             help="Type to search. Pick as many caregivers as you want to build schedules for.",
         )
         st.caption(f"{len(names)} caregivers for the week of {mc.week_range(dataset['week_start'])}.")
+        _live_caption()
         if next_clicked:
             ss["picked"] = list(ss.get("picked_ms", []))
             mc.load_schedules_for(dataset, ss["picked"])          # only the chosen caregivers' schedules
-            if "open_shifts" not in dataset:          # (sample data already has them)
-                status = st.status("Loading open shifts and client details...", expanded=True)
-                try:
-                    dataset.update(mc.load_open_shifts(WELLSKY_USERNAME, WELLSKY_PASSWORD,
-                                                       ss.get("weeks", NEXT_WEEK), progress=status.write))
-                    status.update(label="Open shifts loaded", state="complete", expanded=False)
-                except Exception as e:
-                    status.update(label="Couldn't finish", state="error", expanded=False)
-                    show_error(e, "loading the open shifts")
-                    return
+            if "open_shifts" not in dataset and not finish_open_shifts(dataset):
+                return
             go("build")
             st.rerun()
 
