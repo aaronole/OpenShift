@@ -233,10 +233,6 @@ def select_step(next_clicked):
             help="Type to search. Pick as many caregivers as you want to build schedules for.",
         )
         st.caption(f"{len(names)} caregivers for the week of {mc.week_range(dataset['week_start'])}.")
-        if st.button("Reload list", key="reload"):
-            ss.pop("dataset", None)
-            st.rerun()
-
         if next_clicked:
             ss["picked"] = list(ss.get("picked_ms", []))
             if "open_shifts" not in dataset:          # (sample data already has them)
@@ -250,6 +246,14 @@ def select_step(next_clicked):
                     show_error(e, "loading the open shifts")
                     return
             go("build")
+            st.rerun()
+
+    # tucked away in the bottom-right corner, well clear of the READY button
+    st.markdown("<div style='height:42vh'></div>", unsafe_allow_html=True)
+    _, corner = st.columns([5, 1])
+    with corner:
+        if st.button("Reload caregivers", key="reload", type="tertiary", help="Fetch the caregiver list from WellSky again"):
+            ss.pop("dataset", None)
             st.rerun()
 
 
