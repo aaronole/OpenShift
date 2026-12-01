@@ -15,7 +15,14 @@ from bs4 import BeautifulSoup
 
 import fills_core as core
 
-BUFFER_MINUTES = 15          # gap kept between a fitted open shift and its neighbors
+BUFFER_MINUTES = 15          # gap used when a shift doesn't say otherwise
+UTAH_ONLY_BUFFER = 15        # clients tagged only Utah County need this much room between shifts
+OTHER_BUFFER = 30            # every other client (any other area, or Utah County plus another) needs this much
+
+
+def buffer_for(regions):
+    """Minutes to keep between a fitted open shift and its neighbors, based on the client's area tags."""
+    return UTAH_ONLY_BUFFER if list(regions or []) == ["Utah County"] else OTHER_BUFFER
 ALL_REGIONS = list(core.REGIONS)
 UNKNOWN_REGION = "Area unknown"
 
@@ -368,7 +375,7 @@ def fit_day(items, buffer=BUFFER_MINUTES):
     "doesn't fit, leave blank".
 
     Rules: an open shift sitting between two existing shifts is kept `buffer`
-    minutes from at least one of them, on the side nearer its original time. With
+    minutes from at least one of them (`buffer`, or the shift's own "buffer" if it has one), on the side nearer its original time. With
     only one neighbor it keeps its original time unless that is closer than
     `buffer`. Several open shifts in a row are fitted as one block.
     """
@@ -389,7 +396,7 @@ def fit_day(items, buffer=BUFFER_MINUTES):
     return result
 
 
-def _fit_run(run, prev_end, next_start, buffer, result):
+def _fit_run(run, prev_end, next_start, default_buffer, result):
     durations = []
     for it in run:
         if it["start"] is None or it["end"] is None or it["end"] <= it["start"]:
@@ -401,10 +408,12 @@ def _fit_run(run, prev_end, next_start, buffer, result):
             result[it["ref"]] = None
         return
 
-    total = sum(durations) + buffer * (len(run) - 1)
+    bufs = [it.get("buffer", default_buffer) for it in run]
+    gaps = [max(bufs[k], bufs[k + 1]) for k in range(len(run) - 1)]     # room between open shifts in a row
+    total = sum(durations) + sum(gaps)
     pref = run[0]["start"]
-    lo = prev_end + buffer if prev_end is not None else None
-    hi = next_start - buffer if next_start is not None else None
+    lo = prev_end + bufs[0] if prev_end is not None else None
+    hi = next_start - bufs[-1] if next_start is not None else None
 
     if lo is not None and hi is not None:
         if hi - lo < total:
@@ -426,9 +435,9 @@ def _fit_run(run, prev_end, next_start, buffer, result):
             result[it["ref"]] = None
         return
     t = start
-    for it, d in zip(run, durations):
+    for k, (it, d) in enumerate(zip(run, durations)):
         result[it["ref"]] = (t, t + d)
-        t += d + buffer
+        t += d + (gaps[k] if k < len(gaps) else 0)
 
 
 # ==========================================
@@ -477,7 +486,8 @@ def build_review(dataset, picked, plan):
             for r in refs:
                 src = open_by_id.get(r) or sched_by_id.get(r)
                 if src:
-                    fit_in.append({"ref": r, "open": src["open"], "start": src["start"], "end": src["end"]})
+                    fit_in.append({"ref": r, "open": src["open"], "start": src["start"], "end": src["end"],
+                                   "buffer": buffer_for(src.get("regions"))})
             fitted = fit_day(fit_in)
             items = []
             for it in fit_in:
