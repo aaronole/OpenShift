@@ -72,8 +72,10 @@ st.markdown(
     .block-container .stButton > button {padding:0.4rem 1rem;}
 
     /* caregiver chips in Stonebridge teal */
-    span[data-baseweb="tag"] {background-color:#1D5066 !important; color:#fff !important; border-radius:3px;}
-    span[data-baseweb="tag"] span, span[data-baseweb="tag"] svg {color:#fff !important; fill:#fff !important;}
+    [data-baseweb="tag"], div[data-testid="stMultiSelect"] [data-baseweb="tag"] {
+        background-color:#1D5066 !important; background:#1D5066 !important; color:#fff !important; border-radius:3px;}
+    [data-baseweb="tag"] *, div[data-testid="stMultiSelect"] [data-baseweb="tag"] * {
+        color:#fff !important; fill:#fff !important; background-color:transparent !important;}
 
     h3 {font-size:0.8rem !important; font-weight:600 !important; letter-spacing:0.16em; text-transform:uppercase;
         color:#6B6B6B !important; padding-bottom:0.4rem !important;}
