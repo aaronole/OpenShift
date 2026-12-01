@@ -355,6 +355,42 @@ def load_open_shifts(username, password, weeks, progress=None) -> dict:
     return {"open_shifts": opens, "has_unknown_region": any(UNKNOWN_REGION in o["regions"] for o in opens)}
 
 
+class OpenShiftsJob:
+    """
+    Fetches the open shifts in a background thread so it can run while the scheduler is still
+    choosing caregivers. The thread never touches Streamlit; the page just checks on it.
+    """
+
+    def __init__(self, username, password, weeks):
+        import threading
+        self.status = "running"            # running | done | error
+        self.result = None
+        self.error = None
+        self.messages = []
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._run, args=(username, password, weeks), daemon=True)
+        self._thread.start()
+
+    def _note(self, message):
+        with self._lock:
+            self.messages.append(str(message))
+
+    def last_message(self):
+        with self._lock:
+            return self.messages[-1] if self.messages else "Starting..."
+
+    def _run(self, username, password, weeks):
+        try:
+            result = load_open_shifts(username, password, weeks, progress=self._note)
+            self.result, self.status = result, "done"
+        except BaseException as e:              # shown to the user later, on the main thread
+            self.error, self.status = e, "error"
+
+    @property
+    def finished(self):
+        return self.status != "running"
+
+
 # ==========================================
 # SAMPLE DATA (for trying the app without WellSky)
 # ==========================================
