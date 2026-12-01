@@ -63,11 +63,13 @@ input[type=checkbox]{accent-color:var(--teal);width:16px;height:16px}
 html,body{overscroll-behavior:contain}
 body.fit{overflow:hidden}
 .board .top,.board .bot{overscroll-behavior:contain}
-.seg3{display:inline-flex;border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#fff}
-.seg3 button{border:0;background:#fff;color:var(--ink);font:inherit;font-size:1rem;padding:8px 22px;white-space:nowrap}
+.seg3{display:inline-flex;border:1px solid var(--line);border-radius:12px;background:#fff}
+.seg3 button{border:0;background:#fff;color:var(--ink);font:inherit;font-size:1rem;padding:8px 22px;white-space:nowrap;border-radius:0}
 .seg3 button+button{border-left:1px solid var(--line)}
+.seg3 button:first-child{border-radius:11px 0 0 11px}
+.seg3 button:last-child{border-radius:0 11px 11px 0}
 .seg3 button:not(.on):hover{background:#F4F7F7}
-.seg3 button.on{background:#E3ECEA;color:#2E5560;box-shadow:inset 0 0 0 1px #2E5560}
+.seg3 button.on{background:var(--teal-tint);color:var(--teal);font-weight:600;box-shadow:inset 0 0 0 1px var(--teal)}
 .hdr-r{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 details.miss{position:relative}
 details.miss summary{list-style:none;cursor:pointer;color:var(--amber);font-weight:600;font-size:.86rem;border:1px solid var(--amber);background:var(--amber-tint);border-radius:999px;padding:4px 12px}
@@ -156,6 +158,7 @@ function init(a){
   S = {session:a.session, mode:a.mode, data:a.data, cur:0};
   if(S.mode==='build'){
     var d=S.data;
+    d.regions=d.regions.slice().reverse();     // Utah County, Salt Lake County, Weber/Davis/Logan
     S.region=d.regions[0];
     S.multi=false;
     S.openById={}; d.open_shifts.forEach(function(o){S.openById[o.id]=o;});
