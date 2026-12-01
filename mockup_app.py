@@ -235,6 +235,7 @@ def select_step(next_clicked):
         st.caption(f"{len(names)} caregivers for the week of {mc.week_range(dataset['week_start'])}.")
         if next_clicked:
             ss["picked"] = list(ss.get("picked_ms", []))
+            mc.load_schedules_for(dataset, ss["picked"])          # only the chosen caregivers' schedules
             if "open_shifts" not in dataset:          # (sample data already has them)
                 status = st.status("Loading open shifts and client details...", expanded=True)
                 try:
