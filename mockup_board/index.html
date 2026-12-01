@@ -77,9 +77,12 @@ details.miss summary::-webkit-details-marker{display:none}
 details.miss .pop{position:absolute;right:0;top:calc(100% + 6px);z-index:30;background:#fff;border:1px solid var(--line);border-radius:4px;box-shadow:0 6px 18px rgba(0,0,0,.14);padding:10px 14px;min-width:220px;max-height:260px;overflow:auto;font-size:.86rem}
 details.miss .pop b{display:block;margin-bottom:4px;color:var(--ink)}
 .board{display:flex;flex-direction:column;height:100vh;gap:10px}
-.board .top{flex:1;min-height:0;overflow:auto}
-.board .bot{flex:none;max-height:46%;overflow:auto;margin-bottom:2px}
-.board .panel{margin-bottom:0}
+.board .top,.board .bot{display:flex;flex-direction:column;overflow:hidden;background:var(--card);border:1px solid var(--line);border-radius:4px;box-shadow:0 1px 2px rgba(29,80,102,.05)}
+.board .top{flex:1;min-height:0}
+.board .bot{flex:none;max-height:46%;margin-bottom:2px}
+.board .sc{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain}
+.board .ph{flex:none}
+.board .optbar{flex:none}
 .ph.sticky{position:sticky;top:0;z-index:6;background:var(--card)}
 .acts{display:flex;gap:8px;align-items:center}
 .btn{font:inherit;font-weight:600;letter-spacing:.04em;padding:7px 18px;border-radius:3px;border:1px solid var(--teal);background:#fff;color:var(--teal)}
@@ -239,17 +242,17 @@ function buildHtml(){
       refs.map(function(r){ return stileHtml(r, day.date); }).join('')+'</div>';
   }).join('');
 
-  return '<div class="board"><div class="top"><div id="flash" class="hint" style="display:none;margin:0 0 8px;color:#B3261E;font-weight:600"></div><div class="panel"><div class="ph sticky"><h2>Open shifts</h2><div class="hdr-r">'+filt+'</div></div>'+
-    '<div class="grid">'+cols+'</div>'+
+  return '<div class="board"><div class="top"><div id="flash" class="hint" style="display:none;margin:0;padding:6px 14px;color:#B3261E;font-weight:600"></div><div class="ph"><h2>Open shifts</h2><div class="hdr-r">'+filt+'</div></div>'+
+    '<div class="sc"><div class="grid">'+cols+'</div></div>'+
     '<div class="optbar"><label class="switch"><input type="checkbox" id="multi" '+(S.multi?'checked':'')+'> Add Shifts to Multiple Schedules</label>'+
     '<span class="key"><span class="sw" style="background:var(--teal-tint);border-color:var(--teal)"></span>Open</span>'+
     '<span class="key"><span class="sw" style="background:var(--amber-tint);border-color:var(--amber)"></span>Already on a mock schedule (number = how many)</span>'+
-    '<span class="hint" style="margin-left:auto">'+shown+' shown · click a shift to add it, or drag it onto a day below</span></div></div></div>'+
-    '<div class="bot"><div class="panel"><div class="ph sticky"><div class="cgbar">'+
+    '<span class="hint" style="margin-left:auto">'+shown+' shown · click a shift to add it, or drag it onto a day below</span></div></div>'+
+    '<div class="bot"><div class="ph"><div class="cgbar">'+
     '<button class="nav" data-step="-1" '+(S.cur===0?'disabled':'')+' aria-label="Previous caregiver">‹</button>'+
     '<div class="name">'+esc(cg.name)+'</div>'+
     '<button class="nav" data-step="1" '+(S.cur===d.caregivers.length-1?'disabled':'')+' aria-label="Next caregiver">›</button></div>'+
-    '<div class="pills">'+pills+'</div></div><div class="grid" id="sched">'+bottom+'</div></div></div></div>';
+    '<div class="pills">'+pills+'</div></div><div class="sc"><div class="grid" id="sched">'+bottom+'</div></div></div></div>';
 }
 function stileHtml(ref, date){
   var o=S.openById[ref];
@@ -365,11 +368,11 @@ function emitReview(action){
 function render(){
   if(!S) return;
   var scroll=window.scrollY, tops={};
-  ['top','bot'].forEach(function(c){ var el=root.querySelector('.'+c); if(el) tops[c]=el.scrollTop; });
+  ['top','bot'].forEach(function(c){ var el=root.querySelector('.'+c+' .sc'); if(el) tops[c]=el.scrollTop; });
   document.body.classList.toggle('fit', S.mode==='build');
   root.innerHTML=(S.mode==='build'?buildHtml():reviewHtml());
   window.scrollTo(0,scroll);
-  Object.keys(tops).forEach(function(c){ var el=root.querySelector('.'+c); if(el) el.scrollTop=tops[c]; });
+  Object.keys(tops).forEach(function(c){ var el=root.querySelector('.'+c+' .sc'); if(el) el.scrollTop=tops[c]; });
   setHeight();
 }
 
