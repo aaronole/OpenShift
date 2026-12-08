@@ -39,6 +39,8 @@ input[type=checkbox]{accent-color:var(--teal);width:16px;height:16px}
 .key{display:inline-flex;align-items:center;gap:6px;color:var(--muted);font-size:.82rem}
 .sw{width:14px;height:14px;border-radius:3px;display:inline-block;border:1px solid}
 .cgbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.cgbar .hrs{margin-left:10px;padding:4px 12px;border:1px solid var(--teal);border-radius:999px;color:var(--teal);font-weight:700;font-size:1rem;white-space:nowrap;background:var(--teal-tint)}
+.cgbar .hrs.over{color:#B3261E;border-color:#B3261E;background:#FDECEA}
 .cgbar .name{font-size:1.15rem;font-weight:700;color:var(--teal);min-width:150px;text-align:center}
 .nav{border:1px solid var(--teal);background:#fff;color:var(--teal);border-radius:3px;width:34px;height:32px;font-size:1.1rem;font-weight:700}
 .nav:hover{background:var(--teal-tint)}
@@ -196,6 +198,21 @@ function init(a){
 }
 
 /* ======================= BUILD ======================= */
+var HOURS_LIMIT=38;
+function shiftHrs(o){ return (o && o.start!=null && o.end!=null && o.end>o.start) ? Math.max((o.end-o.start)/60,1) : 0; }
+function fmtHrs(h){ return (Math.round(h*100)/100).toString(); }
+function hoursFor(cgId){
+  var orig=0, add=0;
+  Object.keys(S.plan[cgId]||{}).forEach(function(k){ S.plan[cgId][k].forEach(function(r){
+    if(S.openById[r]) add+=shiftHrs(S.openById[r]); else if(S.schedById[r]) orig+=shiftHrs(S.schedById[r]);
+  }); });
+  return {total:orig+add, orig:orig, add:add};
+}
+function hoursBadge(cgId){
+  var h=hoursFor(cgId), over=h.total>=HOURS_LIMIT;
+  return '<div class="hrs'+(over?' over':'')+'" title="Scheduled '+fmtHrs(h.orig)+' + Added '+fmtHrs(h.add)+(over?' — at or over the '+HOURS_LIMIT+'-hour limit':'')+'">'+
+    (over?'⚠ ':'')+fmtHrs(h.total)+' hrs</div>';
+}
 function assignedCount(ref){
   var n=0; Object.keys(S.plan).forEach(function(cg){
     Object.keys(S.plan[cg]).forEach(function(d){ if(S.plan[cg][d].indexOf(ref)>=0) n++; });
@@ -251,7 +268,7 @@ function buildHtml(){
     '<div class="bot"><div class="ph"><div class="cgbar">'+
     '<button class="nav" data-step="-1" '+(S.cur===0?'disabled':'')+' aria-label="Previous caregiver">‹</button>'+
     '<div class="name">'+esc(cg.name)+'</div>'+
-    '<button class="nav" data-step="1" '+(S.cur===d.caregivers.length-1?'disabled':'')+' aria-label="Next caregiver">›</button></div>'+
+    '<button class="nav" data-step="1" '+(S.cur===d.caregivers.length-1?'disabled':'')+' aria-label="Next caregiver">›</button>'+hoursBadge(cg.id)+'</div>'+
     '<div class="pills">'+pills+'</div></div><div class="sc"><div class="grid" id="sched">'+bottom+'</div></div></div></div>';
 }
 function stileHtml(ref, date){
