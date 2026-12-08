@@ -598,6 +598,7 @@ def build_review(dataset, picked, plan):
                     "ref": it["ref"], "added": src["open"], "client": src["client"], "city": src["city"],
                     "visit": src.get("visit"), "visits_total": src.get("visits_total", 1),
                     "start": t[0] if t else None, "end": t[1] if t else None,
+                    "auto_start": t[0] if t else None, "auto_end": t[1] if t else None,
                     "orig_start": src["start"], "orig_end": src["end"],
                     "priority": False,
                 })
