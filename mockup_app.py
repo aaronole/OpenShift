@@ -20,7 +20,7 @@ import mockup_core as mc
 
 log = logging.getLogger(__name__)
 
-APP_TITLE = "Stonebridge MockUp"
+APP_TITLE = "MockUp"
 HERE = Path(__file__).parent
 ICON_PATH = HERE / "favicon.png"
 LOGO_PATH = HERE / "stonebridge-logo.png"
@@ -54,15 +54,16 @@ board = components.declare_component("mockup_board", path=str(HERE / "mockup_boa
 st.markdown(
     """
     <style>
-    @import url('https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@600;700&display=swap');
+    @import url('https://fonts.googleapis.com/css2?family=Source+Sans+3:wght@400;500;600;700&display=swap');
     #MainMenu, footer {visibility: hidden;}
     /* Streamlit's own top bar is 3.75rem tall and sits on top of the page, so the content starts just below it */
     .block-container {max-width: 1500px; padding-top: 4rem; padding-bottom: 0.75rem;}
 
     .sb-left {display:flex; align-items:center; gap:20px;}
     .sb-logo {height:56px; width:auto;}
-    .sb-left h1 {font-family:'Source Sans 3','Source Sans Pro',sans-serif; font-weight:700; font-size:1.6rem;
-                 letter-spacing:0.01em; text-transform:uppercase; color:#1D5066; padding:0; margin:0; line-height:1.1;}
+    .sb-left h1 {font-family:'Source Sans 3','Source Sans Pro',sans-serif; font-weight:500; font-size:2.1rem;
+                 letter-spacing:0; color:#1D5066; padding:0; margin:0; line-height:1;}
+    .sb-sub {font-size:0.72rem; font-weight:400; letter-spacing:0.04em; color:#6B7780; margin-top:3px;}
     .sb-steps {display:flex; gap:6px; justify-content:flex-end; font-size:0.78rem; font-weight:600;
                letter-spacing:0.08em; text-transform:uppercase; white-space:nowrap;}
     .sb-steps span {padding:6px 12px; border:1px solid #D9DEE2; border-radius:3px; background:#fff; color:#6B7780;}
@@ -104,7 +105,7 @@ def brand_html():
         logo = f'<img class="sb-logo" src="data:image/png;base64,{b64}" alt="Stonebridge Home Care Solutions">'
     except OSError:
         logo = ""
-    return f'<div class="sb-left">{logo}<h1>{APP_TITLE}</h1></div>'
+    return f'<div class="sb-left">{logo}<div><h1>{APP_TITLE}</h1><div class="sb-sub">an OpenShift tool</div></div></div>'
 
 
 def steps_html(step):
