@@ -167,7 +167,7 @@ def go(step):
 
 
 def reset_all():
-    for k in ("dataset", "picked_ms", "plan", "review", "weeks", "load_error", "os_job"):
+    for k in ("dataset", "picked_ms", "plan", "review", "weeks", "load_error", "os_job", "review_memory"):
         ss.pop(k, None)
     go("select")
 
@@ -317,7 +317,7 @@ def build_step(back_clicked, next_clicked):
         if back_clicked:
             go("select")
         else:
-            ss["review"] = mc.build_review(dataset, picked, ss.get("plan"))
+            ss["review"] = apply_memory(mc.build_review(dataset, picked, ss.get("plan")))
             go("review")
         st.rerun()
     board(mode="build", data=mc.board_data(dataset, picked, ss.get("plan")), session=f"b{ss['sid']}",
@@ -327,11 +327,24 @@ def build_step(back_clicked, next_clicked):
 # ==========================================
 # 3 · REVIEW
 # ==========================================
+def apply_memory(review):
+    """Put back the time and priority edits made on an earlier visit to Review (for shifts that are still scheduled)."""
+    memory = ss.get("review_memory") or {}
+    for cg in review["caregivers"]:
+        for day in cg["days"]:
+            for it in day["items"]:
+                m = memory.get((cg["id"], day["date"], it["ref"]))
+                if m:
+                    it["start"], it["end"], it["priority"] = m["start"], m["end"], m["priority"]
+    return review
+
+
 def apply_edits(review, value):
     """Copy the times and priorities edited on the Review screen back into `review`."""
     if not value:
         return review
     edits = {}
+    memory = ss.get("review_memory") or {}
     for cg in value.get("caregivers", []):
         for day in cg["days"]:
             for it in day["items"]:
@@ -342,6 +355,12 @@ def apply_edits(review, value):
                 e = edits.get((cg["id"], day["date"], it["ref"]))
                 if e:
                     it["start"], it["end"], it["priority"] = e["start"], e["end"], bool(e["priority"])
+                    key = (cg["id"], day["date"], it["ref"])
+                    if (it["start"], it["end"]) != (it.get("auto_start"), it.get("auto_end")) or it["priority"]:
+                        memory[key] = {"start": it["start"], "end": it["end"], "priority": it["priority"]}   # an edit worth keeping
+                    else:
+                        memory.pop(key, None)                                                                  # changed back to automatic
+    ss["review_memory"] = memory
     return review
 
 
